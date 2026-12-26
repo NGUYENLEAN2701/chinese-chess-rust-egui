@@ -2,6 +2,14 @@
 
 Game cờ tướng viết bằng Rust và egui/eframe: hai người chơi trên cùng một máy, hoặc đánh với engine PikaRust (bản Pikafish viết lại bằng Rust) hay Pikafish.
 
+## Tải và cài (không cần build)
+
+Bản cài sẵn cho Linux 64-bit (amd64): **Debian 13+, Ubuntu 24.04+, Linux Mint 22+** nằm trong [`goi-cai-linux/`](goi-cai-linux/).
+
+```bash
+sudo apt install ./co-tuong_0.3.1_amd64.deb
+```
+
 ## Chạy
 
 ```bash
