@@ -1,0 +1,21 @@
+chức năng kỳ phổ:
+1/ mở một cửa số riêng tương tự duyệt các nước đi
+2/ sơ đồ cơ bản các chức năng:
+
+tạo-mở-lưu
+tên kỳ phổ: abc  
+ghi chú (ấn vào thì hiện ra)
+danh sách nước đi:
+nhật ký:1...
+1. c2=5 | ghi chú
+2. n2+3 | ghi chú 
+thêm phương án
+3/ khi ấn vào một nước đi thì danh sách nước đi sẽ thay đôi để liệt kê các nước đi tiếp theo, và bàn cờ cũng hiện fen theo nước đi:
+ví dụ bấm vào c2=5
+
+danh sách nước đi:
+nhật ký: 1.c2=5 ... 
+1.n2+3 | ghi chú
+
+
+
