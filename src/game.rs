@@ -3,6 +3,8 @@
 //! Toạ độ: `(cột, hàng)`, cột 0..=8 từ trái sang phải, hàng 0..=9 từ trên xuống.
 //! Bên Đen ở phía trên (hàng 0..=4), bên Đỏ ở phía dưới (hàng 5..=9).
 
+use crate::rules::{self, DrawReason, Ruling, Step, Violation};
+
 pub const COLS: i32 = 9;
 pub const ROWS: i32 = 10;
 
@@ -27,6 +29,11 @@ impl Side {
             Side::Red => "Đỏ",
             Side::Black => "Đen",
         }
+    }
+
+    /// Ô `pos` đã sang bên kia sông (với quân của bên này).
+    pub fn crossed_river(self, pos: Pos) -> bool {
+        !on_own_half(self, pos)
     }
 
     /// Hướng "tiến" theo trục hàng.
@@ -363,36 +370,6 @@ impl Board {
         red.0 == black.0 && (black.1 + 1..red.1).all(|r| self.get((red.0, r)).is_none())
     }
 
-    /// Các cặp (quân tấn công, quân bị đe doạ) của bên `side`: quân của `side` (trừ
-    /// tướng và chốt, theo luật được phép đuổi) có thể ăn ngay một quân đối phương (trừ
-    /// tướng) mà quân đó không được canh giữ, tức ăn xong đối phương không ăn lại được.
-    pub fn threats(&self, side: Side) -> Vec<(Pos, Pos)> {
-        let mut out = Vec::new();
-        let attackers: Vec<Pos> = self
-            .pieces()
-            .filter(|(_, p)| p.side == side && !matches!(p.kind, Kind::General | Kind::Soldier))
-            .map(|(pos, _)| pos)
-            .collect();
-        for from in attackers {
-            for to in self.legal_moves_from(from) {
-                let Some(victim) = self.get(to) else { continue };
-                if victim.side == side || victim.kind == Kind::General {
-                    continue;
-                }
-                let mut after = self.clone();
-                after.apply(Move { from, to });
-                let defended = after
-                    .pieces()
-                    .filter(|(_, p)| p.side != side)
-                    .any(|(pos, _)| after.legal_moves_from(pos).contains(&to));
-                if !defended {
-                    out.push((from, to));
-                }
-            }
-        }
-        out
-    }
-
     pub fn in_check(&self, side: Side) -> bool {
         let Some(general) = self.find_general(side) else {
             return true;
@@ -406,17 +383,20 @@ impl Board {
     }
 
     pub fn legal_moves_from(&self, from: Pos) -> Vec<Pos> {
-        let Some(piece) = self.get(from) else {
-            return Vec::new();
-        };
         self.pseudo_moves(from)
             .into_iter()
-            .filter(|&to| {
-                let mut next = self.clone();
-                next.apply(Move { from, to });
-                !next.in_check(piece.side)
-            })
+            .filter(|&to| self.is_safe(Move { from, to }))
             .collect()
+    }
+
+    /// Đi xong nước này thì tướng mình không bị chiếu (hay lộ mặt tướng).
+    pub fn is_safe(&self, mv: Move) -> bool {
+        let Some(piece) = self.get(mv.from) else {
+            return false;
+        };
+        let mut next = self.clone();
+        next.apply(mv);
+        !next.in_check(piece.side)
     }
 
     pub fn has_any_legal_move(&self, side: Side) -> bool {
@@ -621,7 +601,7 @@ pub enum Status {
     Playing,
     /// Bên này thắng (bên kia bị chiếu bí hoặc hết nước đi).
     Won(Side),
-    /// Hoà (app tuyên bố, ví dụ ván máy đấu máy lặp lại thế cờ 3 lần).
+    /// Hoà theo luật (lý do xem `Game::ruling`).
     Draw,
 }
 
@@ -634,38 +614,13 @@ pub struct Record {
     /// Sau nước này bên kia bị chiếu bí: bị chiếu hết, hoặc hết đường đi
     /// (luật cờ tướng tính cả hai là thua).
     pub mate: bool,
-    /// Nước này "tróc" (đuổi): tạo ra mối đe doạ mới ăn một quân không được canh giữ.
-    pub chase: bool,
-    /// Ván kết thúc ngay sau nước này theo luật lặp lại thế cờ (hoà / trường chiếu / trường tróc).
+    /// Các quân (ô của chúng) mà nước này vừa bắt, xem `rules::chased_by`.
+    pub chased: Vec<Pos>,
+    /// Thế cờ sau nước này đã xuất hiện mấy lần trong ván, tính cả lần này.
+    pub repeats: usize,
+    /// Ván kết thúc sau nước này theo luật (hoà, chiếu mãi, bắt mãi).
     pub ruling: Option<Ruling>,
     board_before: Board,
-}
-
-/// Lỗi bị xử thua khi thế cờ lặp lại.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Violation {
-    /// Trường chiếu: chiếu liên tục.
-    PerpetualCheck,
-    /// Trường tróc: đuổi (hoặc vừa chiếu vừa đuổi) liên tục quân không được canh giữ.
-    PerpetualChase,
-}
-
-impl Violation {
-    pub fn name(self) -> &'static str {
-        match self {
-            Violation::PerpetualCheck => "trường chiếu",
-            Violation::PerpetualChase => "trường tróc",
-        }
-    }
-}
-
-/// Phán quyết khi thế cờ lặp lại 3 lần.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Ruling {
-    /// Hoà do lặp lại thế cờ.
-    Draw,
-    /// Bên này phạm luật nên bị xử thua.
-    Loses(Side, Violation),
 }
 
 /// Ký hiệu thêm sau nước đi: `*` ăn quân, `'` chiếu, `"` chiếu bí (chiếu hết hoặc
@@ -695,6 +650,8 @@ pub struct Game {
     /// Thế cờ lúc bắt đầu ván (thế ban đầu chuẩn hoặc thế tự xếp).
     pub start_board: Board,
     pub start_turn: Side,
+    /// Thế xuất phát đã hoà sẵn vì ít quân.
+    start_ruling: Option<Ruling>,
 }
 
 impl Default for Game {
@@ -712,115 +669,147 @@ impl Game {
         let mut g = Game {
             start_board: board.clone(),
             start_turn: turn,
+            start_ruling: None,
             board,
             turn,
             history: Vec::new(),
             status: Status::Playing,
         };
+        if g.board.has_any_legal_move(turn) {
+            g.start_ruling = rules::material_draw(&g.board).map(Ruling::Draw);
+        }
         g.update_status();
         g
     }
 
+    /// Tính lại trạng thái theo nước cuối cùng.
     fn update_status(&mut self) {
         // Trong cờ tướng, hết nước đi (kể cả không bị chiếu) là thua.
-        self.status = if self.board.has_any_legal_move(self.turn) {
-            Status::Playing
-        } else {
-            Status::Won(self.turn.opponent())
+        let mate = match self.history.last() {
+            Some(rec) => rec.mate,
+            None => !self.board.has_any_legal_move(self.turn),
+        };
+        self.status = match self.ruling() {
+            _ if mate => Status::Won(self.turn.opponent()),
+            Some(Ruling::Draw(_)) => Status::Draw,
+            Some(Ruling::Loses(side, _)) => Status::Won(side.opponent()),
+            None => Status::Playing,
         };
     }
 
-    /// Lần lặp lại thế cờ thì xử (lần trước đó chỉ là cảnh báo).
-    pub const RULING_REPETITION: usize = 4;
-
-    /// Xét luật khi thế cờ hiện tại xuất hiện lần thứ 4 (không cần liên tục); lần thứ 3 chỉ
-    /// cảnh báo (xem `repetition_warning`). Xét các nước đi từ lần xuất hiện đầu tiên tới giờ:
-    /// - một bên nước nào cũng chiếu: bên đó thua (trường chiếu);
-    /// - một bên nước nào cũng chiếu hoặc tróc, có ít nhất một nước tróc: bên đó thua (trường tróc);
-    /// - cả hai cùng vi phạm cùng loại, hoặc không ai vi phạm: hoà.
-    ///
-    /// Trường chiếu nặng hơn trường tróc: một bên trường chiếu, bên kia trường tróc thì bên
-    /// trường chiếu thua. Chiếu / đuổi liên tục mà thế cờ không lặp lại thì không sao.
-    pub fn repetition_ruling(&self) -> Option<Ruling> {
-        self.judge_repetition(Self::RULING_REPETITION)
-    }
-
-    /// Thế cờ hiện tại vừa xuất hiện lần thứ 3: cảnh báo, kèm điều sẽ xảy ra nếu lặp
-    /// lại thêm một lần nữa (hoà, hoặc bên nào bị xử thua).
-    pub fn repetition_warning(&self) -> Option<Ruling> {
-        if self.status != Status::Playing || self.repetition_count() != Self::RULING_REPETITION - 1 {
-            return None;
-        }
-        self.judge_repetition(Self::RULING_REPETITION - 1)
-    }
-
-    /// Xét các nước từ lần xuất hiện thứ `times` tính ngược về của thế hiện tại.
-    fn judge_repetition(&self, times: usize) -> Option<Ruling> {
-        if self.repetition_count() < times {
-            return None;
-        }
-        // Các thời điểm (số lượt đã đi) mà thế cờ giống thế hiện tại.
-        let n = self.history.len();
-        let mut occurrences = Vec::new();
-        let mut turn = self.start_turn;
-        for (i, rec) in self.history.iter().enumerate() {
-            if turn == self.turn && rec.board_before == self.board {
-                occurrences.push(i);
-            }
-            turn = turn.opponent();
-        }
-        occurrences.push(n);
-        if occurrences.len() < times {
-            return None;
-        }
-        let first = occurrences[occurrences.len() - times];
-        // Bên đi ở lượt i: start_turn nếu i chẵn.
-        let side_of = |i: usize| if i % 2 == 0 { self.start_turn } else { self.start_turn.opponent() };
-        let violation = |side: Side| -> Option<Violation> {
-            let moves: Vec<&Record> =
-                (first..n).filter(|&i| side_of(i) == side).map(|i| &self.history[i]).collect();
-            if moves.is_empty() {
-                None
-            } else if moves.iter().all(|r| r.check) {
-                Some(Violation::PerpetualCheck)
-            } else if moves.iter().all(|r| r.check || r.chase) {
-                Some(Violation::PerpetualChase)
-            } else {
-                None
-            }
-        };
-        Some(match (violation(Side::Red), violation(Side::Black)) {
-            (Some(a), Some(b)) if a == b => Ruling::Draw,
-            (Some(Violation::PerpetualCheck), Some(_)) => Ruling::Loses(Side::Red, Violation::PerpetualCheck),
-            (Some(_), Some(Violation::PerpetualCheck)) => Ruling::Loses(Side::Black, Violation::PerpetualCheck),
-            (Some(v), None) => Ruling::Loses(Side::Red, v),
-            (None, Some(v)) => Ruling::Loses(Side::Black, v),
-            _ => Ruling::Draw,
-        })
-    }
-
-    /// Phán quyết theo luật lặp lại ở thế cờ hiện tại (nếu ván vừa kết thúc vì nó).
+    /// Phán quyết theo luật ở thế cờ hiện tại (nếu ván kết thúc vì nó, không kể chiếu bí).
     pub fn ruling(&self) -> Option<Ruling> {
-        self.history.last().and_then(|r| r.ruling)
+        self.history.last().map_or(self.start_ruling, |r| r.ruling)
     }
 
-    /// Số lần thế cờ hiện tại (vị trí quân và bên đi) đã xuất hiện trong ván,
-    /// tính cả lần này. Không cần liên tục.
-    pub fn repetition_count(&self) -> usize {
-        let mut turn = self.start_turn;
-        let mut count = 1;
-        for rec in &self.history {
-            // `board_before` là thế cờ trước nước thứ i, lúc đó tới lượt `turn`.
-            if turn == self.turn && rec.board_before == self.board {
-                count += 1;
-            }
-            turn = turn.opponent();
+    /// Bên đi nước thứ `i` (tính từ 0).
+    fn side_of(&self, i: usize) -> Side {
+        if i % 2 == 0 { self.start_turn } else { self.start_turn.opponent() }
+    }
+
+    /// Xét luật cho thế cờ sau nước vừa đi.
+    fn judge_last(&self) -> Option<Ruling> {
+        let n = self.history.len();
+        let mover = self.turn.opponent();
+        let repeats = self.history.last()?.repeats;
+        // Đếm số lần phạm liên tục. Phải đang quay lại thế cờ cũ: đuổi mà mỗi lần một thế mới thì không cấm.
+        if repeats > 1
+            && let Some(v) = self.persistent(rules::MAX_IN_A_ROW, n, mover)
+        {
+            return Some(Ruling::Loses(mover, v));
         }
-        count
+        if repeats >= rules::MAX_REPEATS {
+            return self.judge_repetition(rules::MAX_REPEATS);
+        }
+        if self.plies_without_capture() > rules::MAX_QUIET {
+            return Some(Ruling::Draw(DrawReason::NoCapture));
+        }
+        rules::material_draw(&self.board).map(Ruling::Draw)
     }
 
-    /// Số lượt đi liên tiếp gần nhất không có quân nào bị ăn
-    /// (một nước trong nhật ký = 2 lượt: Đỏ và Đen).
+    /// Lỗi mà `side` phạm trong cả `times` nước gần nhất của mình, xét `end` nước đầu của ván
+    /// (nước cuối trong đó phải là của `side`).
+    fn persistent(&self, times: usize, end: usize, side: Side) -> Option<Violation> {
+        // Xen giữa là các nước đáp lại của đối phương.
+        let first = end.checked_sub(2 * times - 1)?;
+        rules::persistent(&self.steps(first, end), side)
+    }
+
+    fn steps(&self, from: usize, to: usize) -> Vec<Step<'_>> {
+        (from..to)
+            .map(|i| {
+                let r = &self.history[i];
+                Step { side: self.side_of(i), mv: r.mv, check: r.check, chased: &r.chased }
+            })
+            .collect()
+    }
+
+    /// Xét luật lặp từ lần xuất hiện thứ `times` tính ngược về trước. Bên phạm luật chỉ bị xử ngay sau
+    /// nước của chính mình; đối phương vừa đi thì trả về `None` để họ còn cơ hội đổi nước.
+    fn judge_repetition(&self, times: usize) -> Option<Ruling> {
+        let seen = self.occurrences();
+        let first = seen[seen.len().checked_sub(times)?];
+        let ruling = rules::judge(&self.steps(first, self.history.len()));
+        (!matches!(ruling, Ruling::Loses(side, _) if side == self.turn)).then_some(ruling)
+    }
+
+    /// Những lần thế cờ hiện tại (vị trí quân và bên đi) xuất hiện trong ván, tính bằng số nước đã đi
+    /// (0 là thế xuất phát). Phần tử cuối là lần này.
+    fn occurrences(&self) -> Vec<usize> {
+        let n = self.history.len();
+        // `board_before` của nước i là thế cờ sau i nước. Cùng bên đi nên chỉ xét các i cách nhau chẵn nước.
+        let mut out: Vec<usize> = (n % 2..n).step_by(2).filter(|&i| self.history[i].board_before == self.board).collect();
+        out.push(n);
+        out
+    }
+
+    /// Ván vừa hoà vì lặp thế cờ: các lần xuất hiện của thế đó, tính bằng số nước đã đi; không thì rỗng.
+    pub fn drawn_repeats(&self) -> Vec<usize> {
+        match self.history.last() {
+            Some(r) if r.repeats >= rules::MAX_REPEATS && matches!(r.ruling, Some(Ruling::Draw(_))) => self.occurrences(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Lời nhắc khi một bên sắp bị xử vì chiếu mãi, bắt mãi, hoặc thế cờ sắp lặp đủ số lần để hoà.
+    pub fn warning(&self) -> Option<String> {
+        use rules::{MAX_IN_A_ROW, MAX_REPEATS};
+        let last = self.history.last()?;
+        if self.status != Status::Playing {
+            return None;
+        }
+        // Đối phương vừa đáp lại, tới lượt bên đang phạm: nhắc trước khi họ đi nước cuối cùng.
+        let n = self.history.len();
+        if let Some(v) = self.persistent(MAX_IN_A_ROW - 1, n - 1, self.turn)
+            && self.persistent(MAX_IN_A_ROW, n - 1, self.turn).is_none()
+        {
+            return Some(format!(
+                "{} đã {} {} lần liên tục. Thêm lần nữa mà lặp lại thế cờ là thua",
+                self.turn.name(),
+                v.name(),
+                MAX_IN_A_ROW - 1
+            ));
+        }
+        if last.repeats != MAX_REPEATS - 1 {
+            return None;
+        }
+        let ruling = self.judge_repetition(MAX_REPEATS - 1)?;
+        // Đang đi tiếp trong đoạn lặp thì thế nào cũng là lần áp chót, chỉ báo một lần: nước trước đó (của
+        // chính bên này, nếu là lỗi của một bên) đã báo rồi thì thôi.
+        let back = if matches!(ruling, Ruling::Draw(_)) { 2 } else { 3 };
+        if n.checked_sub(back).is_some_and(|i| self.history[i].repeats >= MAX_REPEATS - 1) {
+            return None;
+        }
+        let outcome = match ruling {
+            Ruling::Draw(_) => "hoà".to_string(),
+            Ruling::Loses(side, _) => format!("{} thắng", side.opponent().name()),
+        };
+        let reason = ruling.to_string();
+        let reason = reason.split(", lặp lại").next().unwrap_or_default();
+        Some(format!("Thế cờ lặp lần {}. Lặp lần nữa thì {outcome}: {reason}", MAX_REPEATS - 1))
+    }
+
+    /// Số nước liên tiếp gần nhất (cộng cả hai bên) không có quân nào bị ăn.
     pub fn plies_without_capture(&self) -> usize {
         self.history.iter().rev().take_while(|rec| rec.captured.is_none()).count()
     }
@@ -840,16 +829,8 @@ impl Game {
         out.push_str(&format!("Moves: {}\n", self.uci_moves().join(" ")));
         if !self.history.is_empty() {
             out.push_str("# Nhật ký:");
-            let offset = usize::from(self.start_turn == Side::Black);
             for (i, rec) in self.history.iter().enumerate() {
-                let ply = i + offset;
-                if ply % 2 == 0 {
-                    out.push_str(&format!(" {}.", ply / 2 + 1));
-                } else if i == 0 {
-                    out.push_str(&format!(" {}. ...", ply / 2 + 1));
-                }
-                out.push(' ');
-                out.push_str(&rec.notation);
+                out.push_str(&format!(" {}. {}", i + 1, rec.notation));
                 out.push_str(rec.suffix());
             }
             out.push('\n');
@@ -883,7 +864,7 @@ impl Game {
         board.validate(turn)?;
         let mut game = Game::from_position(board, turn);
         for (i, m) in moves.iter().enumerate() {
-            let ok = Move::from_uci(m).is_some_and(|mv| game.play(mv));
+            let ok = Move::from_uci(m).is_some_and(|mv| game.replay(mv));
             if !ok {
                 return Err(format!("Nước thứ {} ({m}) không hợp lệ", i + 1));
             }
@@ -923,47 +904,43 @@ impl Game {
 
     /// Đi một nước nếu hợp lệ. Trả về `true` nếu đã đi.
     pub fn play(&mut self, mv: Move) -> bool {
-        if !self.legal_moves_from(mv.from).contains(&mv.to) {
+        self.status == Status::Playing && self.replay(mv)
+    }
+
+    /// Đi lại một nước đã có (ván đã lưu, nhật ký, ván đánh ở nơi khác): nước phải hợp lệ, nhưng không dừng
+    /// ở chỗ luật của app đã xử xong ván mà ván kia vẫn đi tiếp.
+    pub fn replay(&mut self, mv: Move) -> bool {
+        if self.board.get(mv.from).is_none_or(|p| p.side != self.turn)
+            || !self.board.legal_moves_from(mv.from).contains(&mv.to)
+        {
             return false;
         }
         let notation = self.board.notation(mv);
+        let chased = rules::chased_by(&self.board, mv);
         let board_before = self.board.clone();
-        let mover = self.turn;
-        // Mối đe doạ của bên đi trước nước này, quy vị trí quân vừa đi sang ô mới
-        // (để quân đứng yên đe doạ sẵn thì không tính là "đuổi").
-        let threats_before: Vec<(Pos, Pos)> = board_before
-            .threats(mover)
-            .into_iter()
-            .map(|(a, v)| (if a == mv.from { mv.to } else { a }, v))
-            .collect();
         let captured = self.board.apply(mv);
         self.turn = self.turn.opponent();
-        self.update_status();
-        let check = self.board.in_check(self.turn);
-        // Bên kia không còn nước nào (bị chiếu hết hoặc hết đường đi) là thua.
-        let mate = self.status != Status::Playing;
-        let chase = self.board.threats(mover).iter().any(|t| !threats_before.contains(t));
         self.history.push(Record {
             mv,
             notation,
             captured,
-            check,
-            mate,
-            chase,
+            check: self.board.in_check(self.turn),
+            // Bên kia không còn nước nào (bị chiếu hết hoặc hết đường đi) là thua.
+            mate: !self.board.has_any_legal_move(self.turn),
+            chased,
+            repeats: 1,
             ruling: None,
             board_before,
         });
-        if self.status == Status::Playing
-            && let Some(ruling) = self.repetition_ruling()
-        {
-            self.status = match ruling {
-                Ruling::Draw => Status::Draw,
-                Ruling::Loses(side, _) => Status::Won(side.opponent()),
-            };
-            if let Some(rec) = self.history.last_mut() {
-                rec.ruling = Some(ruling);
-            }
+        let repeats = self.occurrences().len();
+        if let Some(rec) = self.history.last_mut() {
+            rec.repeats = repeats;
         }
+        let ruling = if self.history.last().is_some_and(|r| r.mate) { None } else { self.judge_last() };
+        if let Some(rec) = self.history.last_mut() {
+            rec.ruling = ruling;
+        }
+        self.update_status();
         true
     }
 
@@ -973,7 +950,7 @@ impl Game {
         };
         self.board = rec.board_before;
         self.turn = self.turn.opponent();
-        self.status = Status::Playing;
+        self.update_status();
         true
     }
 
@@ -1127,24 +1104,24 @@ mod tests {
     #[test]
     fn repetition() {
         let mut g = Game::default();
-        assert_eq!(g.repetition_count(), 1);
+        let count = |g: &Game| g.history.last().unwrap().repeats;
         // Hai bên đưa mã ra rồi rút về: thế ban đầu lặp lại.
         let cycle = [mv((7, 9), (6, 7)), mv((7, 0), (6, 2)), mv((6, 7), (7, 9)), mv((6, 2), (7, 0))];
         for m in cycle {
             assert!(g.play(m));
         }
-        assert_eq!(g.repetition_count(), 2);
+        assert_eq!(count(&g), 2);
         // Thế sau nước đầu của Đỏ đã có một lần; đi lại thì thành 2 (không cần liên tục).
         assert!(g.play(cycle[0]));
-        assert_eq!(g.repetition_count(), 2);
+        assert_eq!(count(&g), 2);
         for m in &cycle[1..] {
             assert!(g.play(*m));
         }
-        assert_eq!(g.repetition_count(), 3);
+        assert_eq!(count(&g), 3);
         // Cùng vị trí quân nhưng khác bên đi thì không tính.
         let mut b = Game::from_position(Board::initial(), Side::Black);
         assert!(b.play(mv((7, 0), (6, 2))));
-        assert_eq!(b.repetition_count(), 1);
+        assert_eq!(count(&b), 1);
         // Chưa ăn quân nào: đếm mọi lượt; có ăn quân thì đếm lại từ đó.
         assert_eq!(g.plies_without_capture(), 8);
         let mut c = Game::default();
@@ -1155,115 +1132,6 @@ mod tests {
         // Hoà thì không đi tiếp được.
         g.status = Status::Draw;
         assert!(!g.play(cycle[0]));
-    }
-
-    /// Đi lần lượt các nước (dạng ((c,r),(c,r))), trả về trạng thái sau mỗi nước.
-    fn play_all(g: &mut Game, moves: &[(Pos, Pos)]) -> Vec<Status> {
-        moves
-            .iter()
-            .map(|&(a, b)| {
-                assert!(g.play(mv(a, b)), "nước {a:?}->{b:?} không hợp lệ");
-                g.status
-            })
-            .collect()
-    }
-
-    fn board_with(pieces: &[(Side, Kind, Pos)]) -> Board {
-        let mut b = Board::empty();
-        for &(side, kind, pos) in pieces {
-            b.set(pos, Some(Piece { side, kind }));
-        }
-        b
-    }
-
-    #[test]
-    fn perpetual_check_loses() {
-        // Xe đỏ chiếu đi chiếu lại hàng 9 / hàng 8, tướng đen chạy lên xuống.
-        let b = board_with(&[
-            (Side::Black, Kind::General, (4, 0)),
-            (Side::Red, Kind::General, (3, 9)),
-            (Side::Red, Kind::Chariot, (0, 1)),
-        ]);
-        let mut g = Game::from_position(b, Side::Red);
-        let cycle = [((0, 1), (0, 0)), ((4, 0), (4, 1)), ((0, 0), (0, 1)), ((4, 1), (4, 0))];
-        let st = play_all(&mut g, &cycle);
-        assert!(st.iter().all(|s| *s == Status::Playing), "lặp lần 2 chưa xử");
-        assert!(g.history[0].check && !g.history[1].check);
-        assert_eq!(g.repetition_warning(), None);
-        // Lần 3: chỉ cảnh báo (Đỏ đang trường chiếu).
-        let st = play_all(&mut g, &cycle);
-        assert!(st.iter().all(|s| *s == Status::Playing), "lặp lần 3 chỉ cảnh báo");
-        assert_eq!(g.repetition_warning(), Some(Ruling::Loses(Side::Red, Violation::PerpetualCheck)));
-        // Lần 4: xử thua.
-        let st = play_all(&mut g, &cycle);
-        assert_eq!(st[3], Status::Won(Side::Black));
-        assert_eq!(g.repetition_warning(), None);
-        assert_eq!(g.ruling(), Some(Ruling::Loses(Side::Red, Violation::PerpetualCheck)));
-        assert!(!g.play(mv((0, 1), (0, 0))), "ván đã kết thúc");
-        // Lùi lại một nước thì ván tiếp tục được.
-        assert!(g.undo());
-        assert_eq!(g.status, Status::Playing);
-        assert_eq!(g.ruling(), None);
-    }
-
-    #[test]
-    fn perpetual_chase_loses() {
-        // Xe đỏ đuổi pháo đen không được canh giữ dọc hàng 5 / hàng 6.
-        let b = board_with(&[
-            (Side::Black, Kind::General, (4, 0)),
-            (Side::Black, Kind::Cannon, (0, 4)),
-            (Side::Red, Kind::General, (3, 9)),
-            (Side::Red, Kind::Chariot, (8, 3)),
-        ]);
-        let mut g = Game::from_position(b, Side::Red);
-        let cycle = [((8, 3), (8, 4)), ((0, 4), (0, 3)), ((8, 4), (8, 3)), ((0, 3), (0, 4))];
-        play_all(&mut g, &cycle);
-        assert!(g.history[0].chase && g.history[2].chase, "xe đỏ đuổi pháo");
-        assert!(!g.history[1].chase && !g.history[0].check);
-        play_all(&mut g, &cycle);
-        assert_eq!(g.status, Status::Playing);
-        assert_eq!(g.repetition_warning(), Some(Ruling::Loses(Side::Red, Violation::PerpetualChase)));
-        let st = play_all(&mut g, &cycle);
-        assert_eq!(st[3], Status::Won(Side::Black));
-        assert_eq!(g.ruling(), Some(Ruling::Loses(Side::Red, Violation::PerpetualChase)));
-    }
-
-    #[test]
-    fn chasing_a_defended_piece_is_a_draw() {
-        // Như trên nhưng pháo đen được xe đen ở cột 9 canh: không phải "tróc", lặp 3 lần thì hoà.
-        let b = board_with(&[
-            (Side::Black, Kind::General, (4, 0)),
-            (Side::Black, Kind::Cannon, (0, 4)),
-            (Side::Black, Kind::Chariot, (0, 0)),
-            (Side::Red, Kind::General, (3, 9)),
-            (Side::Red, Kind::Chariot, (8, 3)),
-        ]);
-        let mut g = Game::from_position(b, Side::Red);
-        let cycle = [((8, 3), (8, 4)), ((0, 4), (0, 3)), ((8, 4), (8, 3)), ((0, 3), (0, 4))];
-        play_all(&mut g, &cycle);
-        assert!(!g.history[0].chase);
-        play_all(&mut g, &cycle);
-        assert_eq!(g.repetition_warning(), Some(Ruling::Draw));
-        let st = play_all(&mut g, &cycle);
-        assert_eq!(st[3], Status::Draw);
-        assert_eq!(g.ruling(), Some(Ruling::Draw));
-    }
-
-    #[test]
-    fn checks_without_repetition_are_allowed() {
-        // Chiếu liên tục nhưng thế cờ không lặp lại 3 lần: ván vẫn tiếp tục.
-        let b = board_with(&[
-            (Side::Black, Kind::General, (4, 0)),
-            (Side::Red, Kind::General, (3, 9)),
-            (Side::Red, Kind::Chariot, (0, 1)),
-        ]);
-        let mut g = Game::from_position(b, Side::Red);
-        let st = play_all(
-            &mut g,
-            &[((0, 1), (0, 0)), ((4, 0), (4, 1)), ((0, 0), (0, 1)), ((4, 1), (4, 2)), ((0, 1), (0, 2))],
-        );
-        assert!(g.history.iter().step_by(2).all(|r| r.check));
-        assert!(st.iter().all(|s| *s == Status::Playing));
     }
 
     #[test]
@@ -1367,7 +1235,7 @@ mod tests {
         assert!(g.play(mv((7, 7), (4, 7))));
         assert!(g.play(mv((7, 0), (6, 2))));
         let text = g.to_save_text();
-        assert!(text.contains("1. C2=5 n8+7"), "{text}");
+        assert!(text.contains("1. C2=5 2. n8+7"), "{text}");
         let g2 = Game::from_save_text(&text).unwrap();
         assert!(g2.board == g.board && g2.turn == g.turn && g2.history.len() == 2);
         // Thế tự xếp, Đen đi trước.

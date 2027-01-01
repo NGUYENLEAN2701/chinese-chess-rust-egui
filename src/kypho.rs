@@ -34,6 +34,8 @@ pub struct KNode {
     pub title: String,
     /// Ghi chú dài (nhiều dòng), hiện khi bấm vào tiêu đề.
     pub note: String,
+    /// Đang tick để vẽ mũi tên trên bàn cờ. Chỉ nhớ trong lúc app chạy, không ghi vào file.
+    pub arrow: bool,
     pub parent: Option<KNodeId>,
     pub children: Vec<KNodeId>,
 }
@@ -114,7 +116,7 @@ impl Kypho {
     pub fn game_at(&self, at: Option<KNodeId>) -> Game {
         let mut g = Game::from_position(self.start_board.clone(), self.start_turn);
         for id in self.path(at) {
-            g.play(self.nodes[id].mv);
+            g.replay(self.nodes[id].mv);
         }
         g
     }
@@ -132,7 +134,7 @@ impl Kypho {
         }
         let mut g = self.game_at(parent);
         let notation = g.board.notation(mv);
-        if !g.play(mv) {
+        if !g.replay(mv) {
             return None;
         }
         let suffix = g.history.last().map_or("", |r| r.suffix());
@@ -142,6 +144,7 @@ impl Kypho {
             notation: format!("{notation}{suffix}"),
             title: String::new(),
             note: String::new(),
+            arrow: false,
             parent,
             children: Vec::new(),
         });
@@ -150,24 +153,36 @@ impl Kypho {
         Some(id)
     }
 
+    /// Số nước mà sau đó dãy nước tới đúng thế xuất phát của kỳ phổ.
+    pub fn offset_of(&self, start_board: &Board, start_turn: Side, moves: &[Move]) -> Option<usize> {
+        let (mut board, mut turn) = (start_board.clone(), start_turn);
+        for i in 0..=moves.len() {
+            if board == self.start_board && turn == self.start_turn {
+                return Some(i);
+            }
+            board.apply(*moves.get(i)?);
+            turn = turn.opponent();
+        }
+        None
+    }
+
+    /// Dãy nước hợp lệ này dẫn tới thế nào của kỳ phổ (`Some(None)` là thế xuất phát);
+    /// `None` nếu kỳ phổ không có.
+    pub fn locate(&self, start_board: &Board, start_turn: Side, moves: &[Move]) -> Option<Option<KNodeId>> {
+        let offset = self.offset_of(start_board, start_turn, moves)?;
+        let mut at = None;
+        for mv in &moves[offset..] {
+            at = Some(*self.children(at).iter().find(|&&c| self.nodes[c].mv == *mv)?);
+        }
+        Some(at)
+    }
+
     /// Nhập một dãy nước đi (bắt đầu từ thế `start_board`, `start_turn`) vào kỳ phổ: nước
     /// đã có thì giữ, nước mới thành phương án mới. Dãy nước phải đi qua thế xuất phát của
     /// kỳ phổ (thường là ngay từ đầu); kỳ phổ còn trống thì lấy luôn thế xuất phát của dãy.
     /// Trả `None` nếu dãy nước không đi qua thế xuất phát của kỳ phổ.
     pub fn merge_line(&mut self, start_board: &Board, start_turn: Side, moves: &[Move]) -> Option<Merge> {
-        // Tìm số nước `offset` mà sau đó dãy nước tới đúng thế xuất phát của kỳ phổ.
-        let mut g = Game::from_position(start_board.clone(), start_turn);
-        let mut offset = None;
-        for i in 0..=moves.len() {
-            if g.board == self.start_board && g.turn == self.start_turn {
-                offset = Some(i);
-                break;
-            }
-            if i < moves.len() && !g.play(moves[i]) {
-                break;
-            }
-        }
-        let offset = match offset {
+        let offset = match self.offset_of(start_board, start_turn, moves) {
             Some(o) => o,
             None if self.roots.is_empty() => {
                 self.start_board = start_board.clone();
@@ -458,5 +473,25 @@ mod tests {
         assert!(Kypho::from_text(&format!("{head}zz\n")).err().unwrap().contains("không hợp lệ"));
         // Kỳ phổ trống vẫn hợp lệ.
         assert_eq!(Kypho::from_text(head).unwrap().children(None).len(), 0);
+    }
+
+    #[test]
+    fn locate_follows_the_board() {
+        let m = |u: &str| Move::from_uci(u).unwrap();
+        let start = Board::initial();
+        let mut k = Kypho::new(start.clone(), Side::Red);
+        let a = k.add(None, m("h2e2")).unwrap();
+        let b = k.add(Some(a), m("h9g7")).unwrap();
+        let find = |k: &Kypho, moves: &[&str]| k.locate(&start, Side::Red, &moves.iter().map(|u| m(u)).collect::<Vec<_>>());
+        assert_eq!(find(&k, &[]), Some(None));
+        assert_eq!(find(&k, &["h2e2", "h9g7"]), Some(Some(b)));
+        assert_eq!(find(&k, &["b2e2"]), None);
+        // Kỳ phổ bắt đầu từ giữa ván.
+        let at = k.game_at(Some(a));
+        let mut mid = Kypho::new(at.board.clone(), at.turn);
+        let c = mid.add(None, m("h9g7")).unwrap();
+        assert_eq!(find(&mid, &["h2e2"]), Some(None));
+        assert_eq!(find(&mid, &["h2e2", "h9g7"]), Some(Some(c)));
+        assert_eq!(find(&mid, &[]), None);
     }
 }

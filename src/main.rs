@@ -1,3 +1,4 @@
+mod analysis;
 mod app;
 mod cloudbook;
 mod engine;
@@ -6,6 +7,8 @@ mod game;
 mod kypho;
 mod record;
 mod review;
+mod rules;
+mod sound;
 mod survey;
 mod tree;
 mod ziga;

@@ -4,7 +4,7 @@
 //! các phần tử sau là nhánh phụ. Thế cờ đang xem được xác định bằng một
 //! "con trỏ" `Option<NodeId>` (`None` = thế cờ xuất phát).
 
-use crate::game::{Game, Move};
+use crate::game::{Game, Move, Side};
 use std::collections::HashSet;
 
 pub type NodeId = usize;
@@ -12,12 +12,22 @@ pub type NodeId = usize;
 /// Các chỗ rẽ nhánh đang ẩn nhánh phụ, nhận diện bằng nước đứng trước (`None` = thế xuất phát).
 pub type Folded = HashSet<Option<NodeId>>;
 
+/// Một nước đi. Đỏ đi là một nước, Đen đi là một nước, mỗi nước một số riêng (giống `MoveNode` của app Kotlin).
 pub struct Node {
+    /// Nước số mấy kể từ đầu ván (1, 2, 3...).
+    pub number: usize,
+    /// Bên đi nước này.
+    pub side: Side,
     pub mv: Move,
+    /// Thế cờ sau nước này.
+    pub fen: String,
     /// Ký hiệu quốc tế, ví dụ `C2=5`.
     pub notation: String,
     /// Ký hiệu thêm sau nước đi: `*` ăn quân, `'` chiếu, `"` chiếu hết (xem `game::move_suffix`).
     pub suffix: &'static str,
+    /// Nước này làm ván hoà vì lặp thế cờ: các lần thế đó xuất hiện, tính bằng số nước đã đi
+    /// (0 là thế xuất phát); không thì rỗng.
+    pub repeats: Vec<usize>,
     pub parent: Option<NodeId>,
     pub children: Vec<NodeId>,
 }
@@ -32,16 +42,14 @@ pub struct MoveTree {
 /// Một phần tử trên một dòng nhật ký.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Token {
-    /// Số thứ tự nước, ví dụ `3.`.
-    Number(String),
-    /// Ô trống thay cho nước Đỏ (khi dòng bắt đầu bằng nước Đen).
+    /// Ô trống bên cột Đỏ (khi dòng bắt đầu bằng nước Đen).
     Gap,
-    Move { id: NodeId, red: bool },
+    Move(NodeId),
     /// Nút hiện / ẩn `count` nhánh phụ thay cho nước `instead`, rẽ ra sau nước `at`.
     Toggle { at: Option<NodeId>, instead: NodeId, count: usize, folded: bool },
 }
 
-/// Một dòng trong nhật ký: một cặp nước (Đỏ, Đen), hoặc một nút hiện / ẩn nhánh phụ.
+/// Một dòng trong nhật ký: nước Đỏ ở cột trái và nước Đen ở cột phải, hoặc một nút hiện / ẩn nhánh phụ.
 /// Nhánh phụ có cùng bố cục với nhánh chính, thụt lề theo độ lồng.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Row {
@@ -57,8 +65,10 @@ impl MoveTree {
     pub fn from_game(game: &Game) -> (MoveTree, Option<NodeId>) {
         let mut tree = MoveTree::default();
         let mut cursor = None;
+        let mut g = Game::from_position(game.start_board.clone(), game.start_turn);
         for rec in &game.history {
-            cursor = Some(tree.add(cursor, rec.mv, rec.notation.clone(), rec.suffix()));
+            g.replay(rec.mv);
+            cursor = tree.add_last(cursor, &g);
         }
         (tree, cursor)
     }
@@ -94,9 +104,35 @@ impl MoveTree {
             return id;
         }
         let id = self.nodes.len();
-        self.nodes.push(Node { mv, notation, suffix, parent, children: Vec::new() });
+        let (number, side) = match parent.map(|p| &self.nodes[p]) {
+            Some(p) => (p.number + 1, p.side.opponent()),
+            None => (1, Side::Red), // ván cho Đen đi trước thì `add_last` sửa lại
+        };
+        let node = Node { number, side, mv, fen: String::new(), notation, suffix, repeats: Vec::new(), parent, children: Vec::new() };
+        self.nodes.push(node);
         self.children_mut(parent).push(id);
         id
+    }
+
+    /// Thêm nước vừa đi của `game` sau `parent`. Trả về nút của nước đó.
+    pub fn add_last(&mut self, parent: Option<NodeId>, game: &Game) -> Option<NodeId> {
+        let rec = game.history.last()?;
+        let id = self.add(parent, rec.mv, rec.notation.clone(), rec.suffix());
+        let node = &mut self.nodes[id];
+        node.side = game.turn.opponent();
+        node.fen = game.fen();
+        node.repeats = game.drawn_repeats();
+        Some(id)
+    }
+
+    /// Nếu nhánh đi qua `at` hoà vì lặp thế cờ: các nước cùng ra thế cờ đó (`None` là thế xuất phát).
+    /// Tính theo cả nhánh, nên lùi lại xem vẫn còn thấy.
+    pub fn drawn_repeats(&self, at: Option<NodeId>) -> Vec<Option<NodeId>> {
+        let path = self.path(self.line_end(at));
+        let Some(end) = path.iter().find(|&&id| !self.nodes[id].repeats.is_empty()) else {
+            return Vec::new();
+        };
+        self.nodes[*end].repeats.iter().map(|&n| n.checked_sub(1).map(|i| path[i])).collect()
     }
 
     /// Các nút từ nước đầu tiên tới `at` (kể cả `at`).
@@ -111,15 +147,10 @@ impl MoveTree {
         path
     }
 
-    /// Số nước từ thế xuất phát tới `id`.
-    pub fn depth(&self, id: NodeId) -> usize {
-        let mut d = 1;
-        let mut cur = self.nodes[id].parent;
-        while let Some(p) = cur {
-            d += 1;
-            cur = self.nodes[p].parent;
-        }
-        d
+    /// Nước này là phương án thứ mấy ở chỗ rẽ nhánh của nó; `None` nếu chỗ đó chỉ có một nước.
+    pub fn option_of(&self, id: NodeId) -> Option<usize> {
+        let siblings = self.children(self.nodes[id].parent);
+        (siblings.len() > 1).then(|| siblings.iter().position(|&c| c == id).map(|i| i + 1))?
     }
 
     /// Đi theo nhánh chính (`children[0]`) từ `at` tới cuối.
@@ -200,39 +231,33 @@ impl MoveTree {
 
     /// Bố cục các dòng nhật ký. Nhánh phụ đặt ngay dưới dòng có nước mà nó thay thế, sau một
     /// dòng nút hiện / ẩn; chỗ rẽ nằm trong `folded` thì chỉ còn dòng nút.
-    /// `offset` = 1 nếu thế xuất phát cho Đen đi trước.
-    pub fn rows(&self, offset: usize, folded: &Folded) -> Vec<Row> {
+    pub fn rows(&self, folded: &Folded) -> Vec<Row> {
         let mut rows = Vec::new();
         if let Some(&first) = self.roots.first() {
-            self.line(first, 0, offset, folded, &mut rows);
+            self.line(first, 0, folded, &mut rows);
         }
         rows
     }
 
-    fn line(&self, first: NodeId, indent: usize, offset: usize, folded: &Folded, rows: &mut Vec<Row>) {
+    fn line(&self, first: NodeId, indent: usize, folded: &Folded, rows: &mut Vec<Row>) {
         let mut variation_start = indent > 0;
-        let mut ply = self.depth(first) - 1 + offset;
         let mut tokens = Vec::new();
         // Các nước trên dòng này có nhánh phụ thay thế.
         let mut branched = Vec::new();
         let mut cur = Some(first);
         while let Some(n) = cur {
-            let red = ply % 2 == 0;
-            if tokens.is_empty() {
-                tokens.push(Token::Number(format!("{}.", ply / 2 + 1)));
-                if !red {
-                    tokens.push(Token::Gap);
-                }
+            let red = self.nodes[n].side == Side::Red;
+            if tokens.is_empty() && !red {
+                tokens.push(Token::Gap);
             }
-            tokens.push(Token::Move { id: n, red });
+            tokens.push(Token::Move(n));
             let siblings = self.children(self.nodes[n].parent);
             if siblings.first() == Some(&n) && siblings.len() > 1 {
                 branched.push(n);
             }
             cur = self.nodes[n].children.first().copied();
-            ply += 1;
             if red && cur.is_some() {
-                continue; // chờ nước Đen cho đủ cặp
+                continue; // nước Đen nằm cùng dòng
             }
             rows.push(Row { indent, variation_start, tokens: std::mem::take(&mut tokens) });
             variation_start = false;
@@ -244,7 +269,7 @@ impl MoveTree {
                 rows.push(Row { indent, variation_start: false, tokens: vec![toggle] });
                 if !is_folded {
                     for &alt in others {
-                        self.line(alt, indent + 1, offset, folded, rows);
+                        self.line(alt, indent + 1, folded, rows);
                     }
                 }
             }
@@ -265,12 +290,12 @@ mod tests {
     }
 
     /// Viết các dòng thành chuỗi để dễ so sánh.
-    fn render(t: &MoveTree, offset: usize) -> Vec<String> {
-        render_folded(t, offset, &Folded::new())
+    fn render(t: &MoveTree) -> Vec<String> {
+        render_folded(t, &Folded::new())
     }
 
-    fn render_folded(t: &MoveTree, offset: usize, folded: &Folded) -> Vec<String> {
-        t.rows(offset, folded)
+    fn render_folded(t: &MoveTree, folded: &Folded) -> Vec<String> {
+        t.rows(folded)
             .iter()
             .map(|r| {
                 let mut s = "  ".repeat(r.indent);
@@ -281,9 +306,12 @@ mod tests {
                     .tokens
                     .iter()
                     .map(|tk| match tk {
-                        Token::Number(n) => n.clone(),
                         Token::Gap => "_".to_string(),
-                        Token::Move { id, .. } => t.node(*id).notation.clone(),
+                        Token::Move(id) => {
+                            let n = t.node(*id);
+                            let option = t.option_of(*id).map_or(String::new(), |k| format!("({k})"));
+                            format!("{}{option} {}", n.number, n.notation)
+                        }
                         Token::Toggle { instead, count, folded, .. } => {
                             format!("[{} {count} thay {}]", if *folded { "+" } else { "-" }, t.node(*instead).notation)
                         }
@@ -315,20 +343,20 @@ mod tests {
         assert!(t.contains(a, Some(v2)) && !t.contains(b, Some(v2)));
 
         assert_eq!(
-            render(&t, 0),
+            render(&t),
             vec![
-                "1. h2e2 h9g7",
+                "1(1) h2e2 2(1) h9g7",
                 "[- 1 thay h2e2]",
-                "  > 1. b2e2",
+                "  > 1(2) b2e2",
                 "[- 1 thay h9g7]",
-                "  > 1. _ b9c7",
-                "  2. b0c2",
-                "2. h0g2 i9h9",
+                "  > _ 2(2) b9c7",
+                "  3 b0c2",
+                "3 h0g2 4 i9h9",
             ]
         );
         assert_eq!(
-            render_folded(&t, 0, &Folded::from([None, Some(a)])),
-            vec!["1. h2e2 h9g7", "[+ 1 thay h2e2]", "[+ 1 thay h9g7]", "2. h0g2 i9h9"]
+            render_folded(&t, &Folded::from([None, Some(a)])),
+            vec!["1(1) h2e2 2(1) h9g7", "[+ 1 thay h2e2]", "[+ 1 thay h9g7]", "3 h0g2 4 i9h9"]
         );
 
         // Đưa nhánh b9c7 lên làm chính.
@@ -340,7 +368,7 @@ mod tests {
         // Xoá nhánh h9g7 (gồm cả các nước sau nó).
         t.delete(b);
         assert_eq!(t.children(Some(a)), &[v]);
-        assert_eq!(render(&t, 0), vec!["1. h2e2 b9c7", "[- 1 thay h2e2]", "  > 1. b2e2", "2. b0c2"]);
+        assert_eq!(render(&t), vec!["1(1) h2e2 2 b9c7", "[- 1 thay h2e2]", "  > 1(2) b2e2", "3 b0c2"]);
     }
 
     #[test]
@@ -360,33 +388,35 @@ mod tests {
         add(&mut t, Some(n), "a0a1");
         add(&mut t, Some(a), "h7e7");
         assert_eq!(
-            render(&t, 0),
+            render(&t),
             vec![
-                "1. h2e2 h9g7",
+                "1 h2e2 2(1) h9g7",
                 "[- 2 thay h9g7]",
-                "  > 1. _ b9c7",
-                "  2. b0c2 a9b9",
+                "  > _ 2(2) b9c7",
+                "  3 b0c2 4(1) a9b9",
                 "  [- 1 thay a9b9]",
-                "    > 2. _ c6c5",
-                "    3. a0a1",
-                "  3. a0b0",
-                "  > 1. _ h7e7",
-                "2. h0g2 i9h9",
+                "    > _ 4(2) c6c5",
+                "    5 a0a1",
+                "  5 a0b0",
+                "  > _ 2(3) h7e7",
+                "3 h0g2 4 i9h9",
             ]
         );
         let mut points = t.branch_points();
         points.sort();
         assert_eq!(points, vec![Some(a), Some(v2)]);
         // Ẩn nhánh ngoài thì nhánh lồng bên trong cũng ẩn theo.
-        assert_eq!(render_folded(&t, 0, &Folded::from([Some(a)])).len(), 3);
+        assert_eq!(render_folded(&t, &Folded::from([Some(a)])).len(), 3);
     }
 
     #[test]
     fn black_to_move_first_and_from_game() {
-        let mut t = MoveTree::default();
-        let a = add(&mut t, None, "h7e7");
-        add(&mut t, Some(a), "h2e2");
-        assert_eq!(render(&t, 1), vec!["1. _ h7e7", "2. h2e2"]);
+        // Đen đi trước: ô Đỏ của dòng đầu để trống, nước Đen là nước số 1.
+        let mut g = Game::from_position(crate::game::Board::initial(), Side::Black);
+        assert!(g.play(m("h7e7")) && g.play(m("h2e2")));
+        let (t, cursor) = MoveTree::from_game(&g);
+        assert_eq!(render(&t), vec!["_ 1 c8=5", "2 C2=5"]);
+        assert_eq!(t.node(cursor.unwrap()).fen, g.fen());
 
         let mut g = Game::default();
         for s in ["h2e2", "h9g7", "h0g2"] {

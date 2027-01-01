@@ -7,12 +7,13 @@ Game cờ tướng viết bằng Rust và egui/eframe: hai người chơi trên 
 Bản cài sẵn cho Linux 64-bit (amd64): **Debian 13+, Ubuntu 24.04+, Linux Mint 22+** nằm trong [`goi-cai-linux/`](goi-cai-linux/).
 
 ```bash
-sudo apt install ./co-tuong_0.3.1_amd64.deb
+sudo apt install ./co-tuong_0.5.2_amd64.deb
 ```
 
 ## Chạy
 
 ```bash
+sudo apt install libasound2-dev   # một lần, để build phần âm thanh
 cargo run --release
 cargo test --release   # kiểm tra luật (gồm perft độ sâu 3 = 79666)
 cargo test --release -- --ignored   # thử kết nối engine thật
@@ -35,27 +36,37 @@ cargo test --release -- --ignored   # thử kết nối engine thật
     ghép lại `*'` ăn quân và chiếu, `*"` ăn quân và chiếu bí
     (ví dụ `C2+7*`, `R1+9'`, `C5+4*'`).
 - Đi lại (Ctrl+Z), ván mới (N), xoay bàn cờ (F), lưu (Ctrl+S), mở (Ctrl+O).
-- Luật lặp lại thế cờ (mọi chế độ chơi): thế cờ hiện tại (vị trí quân và bên đi) xuất hiện lần thứ 3 trong ván (không
-  cần liên tục) thì có **cảnh báo** (dòng màu cam dưới dòng trạng thái, cho biết lặp thêm lần nữa sẽ hoà hay bên nào bị xử
-  thua). Xuất hiện lần thứ 4 thì **xử**, xét các nước đi từ lần xuất hiện đầu tiên tới giờ:
-  - **Trường chiếu**: một bên nước nào cũng chiếu (bằng một hay nhiều quân) thì bên đó bị xử thua.
-  - **Trường tróc**: một bên nước nào cũng chiếu hoặc đuổi (có ít nhất một nước đuổi) thì bên đó bị xử thua. "Đuổi" là nước
-    tạo ra mối đe doạ mới ăn một quân đối phương (không phải tướng) mà quân đó không có quân canh giữ (ăn xong đối phương
-    không ăn lại được). Theo luật quốc tế, tướng và chốt đuổi quân thì không tính.
-  - Một bên trường chiếu, bên kia trường tróc: bên trường chiếu thua. Cả hai cùng vi phạm một loại, hoặc không ai vi phạm: **hoà**.
-  - Chiếu / đuổi liên tục mà thế cờ không lặp lại thì không bị xử gì.
-  Dòng trạng thái ghi rõ, ví dụ "Đen thắng! (Đỏ phạm luật trường chiếu)" hoặc "Hoà! (thế cờ lặp lại 4 lần)".
-- Máy đấu máy: thêm luật **hoà** khi đi 40 nước liền (mỗi bên 40 lượt) không có quân nào bị ăn. Ván máy đấu máy kết thúc (hoà hoặc chiếu bí) thì app chuyển về chế độ 2 người; nếu biên bản chưa có
+- Luật xử thua và hoà (mọi chế độ chơi, giống app Kotlin trên điện thoại; mã nguồn ở `src/rules.rs`):
+  - **Chiếu mãi, bắt mãi**: chiếu, hoặc bắt cùng một quân, **7 lần liên tục** thì thua. Chỉ xử ngay sau nước của chính bên
+    phạm, và thế cờ phải là thế đã có trước đó (đuổi mà mỗi lần một thế mới thì không cấm). Sau lần thứ 6 có **cảnh báo**
+    (dòng màu cam dưới dòng trạng thái).
+  - "Bắt" là nước vừa tạo ra mối đe doạ mới ăn một quân (không phải tướng) mà quân đó không có căn thật. Mã, pháo bắt xe thì
+    có căn thật cũng là bắt. Không tính là bắt: tướng, chốt đi bắt; bắt chốt chưa qua sông; hai quân cùng loại đòi đổi.
+  - **Lặp thế cờ**: một thế cờ (vị trí quân và bên đi) xuất hiện **lần thứ 5** trong cả ván, không cần liên tục, thì hoà; lần
+    thứ 4 có cảnh báo. Nếu trong đoạn lặp một bên nước nào cũng chiếu, hoặc nước nào cũng bắt một quân, thì bên đó thua.
+    Chiếu mãi nặng hơn bắt mãi; hai bên cùng một lỗi thì hoà. Các nước cùng ra thế cờ đó hiện **màu tím** trong nhật ký.
+  - **Quá 80 nước** (cộng cả hai bên) không ăn quân: hoà.
+  - **Ít quân**: hoà khi với số quân trên bàn không thể xếp ra thế thắng: hai bên hết quân tấn công; pháo và 2 tượng (hoặc
+    ít hơn) gặp 2 tượng (hoặc ít hơn); pháo gặp sĩ; pháo gặp pháo; chỉ còn chốt lụt và tượng; mỗi bên không quá 1 chốt lụt,
+    1 sĩ, 2 tượng.
+  - Dòng trạng thái ghi rõ lý do, ví dụ "Đen thắng! (Đỏ chiếu mãi)" hoặc "Hoà! (thế cờ lặp lại 5 lần)".
+  - Mở ván đã lưu, kỳ phổ hay ván Ziga mà ở đó đi tiếp qua chỗ luật này đã xử thì vẫn xem được đủ các nước.
+- Máy đấu máy: ván kết thúc (chiếu bí, hoà hoặc bị xử thua) thì app chuyển về chế độ 2 người; nếu biên bản chưa có
   kết quả thì kết quả được ghi vào.
+- **Âm thanh**, giống app Kotlin: tiếng đi quân, ăn quân, ting khi chiếu, tèng teng khi thắng, trống khi hoà, và nhạc nền lặp
+  lại. Hai thanh **Nhạc nền** và **Hiệu ứng** ở khung bên phải chỉnh âm lượng (kéo về 0 là tắt), app nhớ cho lần sau. Khi mở
+  Ziga thì nhạc nền tạm dừng.
 - Chấm tròn đỏ ở góc phải bàn cờ chỉ phía quân Đỏ (góc dưới khi quân Đỏ ở dưới, góc trên khi đã xoay bàn cờ).
 - Khi xếp cờ có nút "🔄 Xoay bàn cờ" (hoặc phím F) để xếp theo chiều nhìn của bên Đen.
 - Nhật ký nước đi nằm trong khung riêng giữa bàn cờ và khung chức năng (kéo mép để chỉnh độ rộng), chữ to hơn 2 cỡ.
 - Nhật ký nước đi dạng cây:
   - Dòng đầu là FEN thế xuất phát của ván (bấm để về đầu ván, chuột phải để chép FEN).
+  - Mỗi nước của mỗi bên có số riêng (1, 2, 3, 4...): Đỏ ở cột trái, Đen ở cột phải. Chỗ rẽ nhánh ghi như `10(2)`: nước 10,
+    phương án 2.
   - Bấm vào một nước (hoặc dùng ◀ ▶ ⏮ ⏭, phím ←/→/Home/End) để xem lại thế cờ sau nước đó.
   - Đang xem lại mà đi một nước khác thì tạo **nhánh mới**; nhánh cũ vẫn giữ. Đi đúng nước đã có thì chỉ đi
     theo nhánh cũ.
-  - Nhánh phụ nằm ngay dưới dòng có nước mà nó thay thế, thụt vào và ghi 2 nước một dòng như nhánh chính; nhánh phụ trong
+  - Nhánh phụ nằm ngay dưới dòng có nước mà nó thay thế, thụt vào, bố cục như nhánh chính; nhánh phụ trong
     nhánh phụ thì thụt tiếp, có vạch dọc cho từng cấp. Lồng sâu quá bề rộng khung thì kéo rộng khung hoặc cuộn ngang.
   - Nút "▼ 2 nhánh thay C2=5" ở mỗi chỗ rẽ để ẩn / hiện các nhánh ở đó; nút **Ẩn / Hiện nhánh phụ** (cạnh Biên bản) cho tất
     cả. Chuyển tới một nước nằm trong nhánh đang ẩn thì nhánh đó tự hiện ra.
@@ -89,40 +100,45 @@ Hoặc mở mục "Đường dẫn engine" và bấm vào đường dẫn để 
 tên file: tên có chữ `pikarust` thì chạy với `--eval-file`, còn lại coi như Pikafish (`setoption EvalFile`).
 Trên Linux/macOS, nếu file engine chưa có quyền thực thi, chương trình tự `chmod +x`.
 
-- Chế độ: hai người, bạn cầm Đỏ / Đen đánh với máy, hoặc máy đấu máy.
+- **Chế độ**: hai ô tick **Máy Đỏ** / **Máy Đen**. Không tick ô nào là hai người chơi, tick cả hai là máy đấu máy. Tick khi
+  đang xem lại giữa ván thì máy đi từ đúng chỗ đó (thành nhánh mới).
 - Cấp độ: tick **Độ sâu** và/hoặc **Thời gian** (giây/nước) rồi nhập tham số bên cạnh. Tick cả hai thì máy dừng
   ở giới hạn nào đến trước (`go depth N movetime M`). Luôn phải tick ít nhất một ô. Nút "Mẫu ▾" chọn nhanh các mức
   có sẵn: Dễ (độ sâu 1), Vừa (độ sâu 5), Khó (1 giây/nước), Đại kiện tướng (3 giây/nước). Cấp độ được nhớ giữa các lần mở app.
-- Gợi ý nước đi (phím H): hiện mũi tên trên bàn cờ.
-- Phân tích: engine suy nghĩ liên tục, hiện điểm đánh giá (theo góc nhìn bên Đỏ) và biến chính.
+- **Gợi ý** (ô tick, phím H): engine phân tích liên tục thế đang xem và đưa ra 0 - 3 phương án tốt nhất (nút − / +), kèm
+  điểm theo bên Đỏ và diễn biến. Mỗi phương án một màu, trùng màu mũi tên trên bàn cờ. Bấm một dòng để chỉ xem mũi tên
+  của nước đó, bấm đúp để đi. Số phương án và ô tick được nhớ.
   PikaRust chỉ in kết quả khi tìm xong, nên với PikaRust app chạy `go depth 1, 2, 3…` nối tiếp
   (tối đa 64) thay cho `go infinite`; điểm và biến chính cập nhật sau mỗi độ sâu.
 - Khi đánh với máy, "Đi lại" lùi cả nước của máy để trả lượt về cho bạn.
-- Ô **Đánh giá** luôn hiện (dưới nút Duyệt các nước, trên phần thư viện cờ): điểm theo bên Đỏ, độ sâu, thanh ưu thế
+- Ô **Đánh giá** luôn hiện (cuối khung chức năng): điểm theo bên Đỏ, độ sâu, thanh ưu thế
   (phần đỏ của Đỏ, phần đen của Đen) và biến chính. Chưa phân tích thì là `Đánh giá (độ sâu 0): +0.00 (Cân)`.
 - Ô tick **Ẩn đánh giá khi máy đi**: không hiện điểm, độ sâu, biến chính của các lượt máy tự tính nước (kể cả sau khi
   máy đã đi), để người chơi không biết máy định đi gì. Phân tích và gợi ý do bạn bấm vẫn hiện. Lựa chọn được nhớ.
-- **📖 Kỳ phổ…** (dưới nút Duyệt các nước): cửa sổ soạn / xem kỳ phổ, tức cây các phương án nước đi kèm ghi chú.
+- Nửa dưới khung nhật ký có ba tab: **Duyệt nước đi**, **Kỳ phổ**, **Thư viện**.
+- Tab **Kỳ phổ**: soạn / xem kỳ phổ, tức cây các phương án nước đi kèm ghi chú.
   - **Tạo** (từ thế ban đầu hoặc từ thế đang xem), **Mở…**, **Lưu**, **Lưu thành…** file `.kypho`. Có thay đổi chưa lưu
     thì báo, và hỏi lại trước khi tạo / mở kỳ phổ khác.
   - **Tên kỳ phổ** và **Ghi chú** chung (bấm để mở ra).
-  - **Nhật ký**: đường đi từ thế xuất phát tới thế đang xem (`Đầu 1. C2=5 ...`); bấm vào một nước để quay lại đó.
+  - **Nhật ký**: một dòng gồm **Đầu**, hai nước cuối của đường đang xem và nút ◀ ▶ để lùi / tiến trong kỳ phổ.
   - **Danh sách nước đi**: các phương án đi tiếp ở thế đang xem, mỗi nước hiện **tiêu đề**; bấm vào tiêu đề thì mở ra
     khung rộng với ô tiêu đề ở trên và ô **ghi chú** nhiều dòng ở dưới (bấm lần nữa hoặc "Thu gọn" để đóng; rê chuột lên
-    tiêu đề để đọc nhanh ghi chú). Nút ⬆ ⬇ đổi thứ tự, ✕ xoá (cùng các nước sau nó); `›n` cho biết nước đó còn n phương
+    tiêu đề để đọc nhanh ghi chú). `›n` cho biết nước đó còn n phương
     án đi tiếp. Bấm một nước thì bàn cờ hiện thế sau nước đó
     và danh sách chuyển sang các nước tiếp theo.
-  - **➕ Thêm phương án từ nhật ký**: đánh trên bàn cờ (hai người, đấu với máy hay máy đấu máy) rồi bấm để nhập các nước
+  - Ô tick sau mỗi nước: vẽ mũi tên nước đó trên bàn cờ, đỏ khi tới lượt Đỏ, đen khi tới lượt Đen. Bàn cờ đi tới đâu thì
+    kỳ phổ mở tới đó, nếu trong kỳ phổ có thế ấy. Nút "⋯" để chuyển lên / xuống hoặc xoá.
+  - **Thêm ▾**: đánh trên bàn cờ (hai người, đấu với máy hay máy đấu máy) rồi bấm để nhập các nước
     của nhánh đang xem trong nhật ký (từ nước đầu tới cuối nhánh) vào kỳ phổ; nước đã có thì giữ, nước mới thành phương án
     mới. "Tất cả các nhánh" nhập mọi nhánh trong nhật ký. Nếu kỳ phổ soạn từ thế giữa ván thì chỉ nhập phần sau thế đó;
     kỳ phổ còn trống thì lấy luôn thế xuất phát của ván.
-  - Bàn cờ: nếu ván trên bàn cùng thế xuất phát với kỳ phổ thì đường đi được thêm vào nhật ký chính thành một nhánh (không
-    mất nước đã đi); khác thế xuất phát thì bàn cờ được thay bằng thế của kỳ phổ. Mở kỳ phổ thì app chuyển về chế độ hai
+  - Bàn cờ: nếu ván trên bàn đi qua thế xuất phát của kỳ phổ thì đường đi được thêm vào nhật ký chính thành một nhánh (không
+    mất nước đã đi); không thì bàn cờ được thay bằng thế của kỳ phổ. Bấm một nước trong kỳ phổ thì app chuyển về chế độ hai
     người; vẫn chọn lại được chế độ đấu với máy / máy đấu máy như thường.
   - File `.kypho` là chữ thường: các dòng `Name:`, `Note:`, `FEN:`, rồi `Moves:` và mỗi nước một dòng dạng UCI, thụt 2 dấu
     cách mỗi cấp, sau nước là ` | tiêu đề | ghi chú` (xuống dòng viết `\n`, gạch đứng `\|`). File cũ chỉ có một phần
     sau nước thì phần đó được coi là tiêu đề.
-- **📚 Thư viện cờ (chessdb.cn)** (ô tick, dưới ô Đánh giá): tick thì mới tra thư viện cờ trên mạng; bỏ tick thì app
+- Tab **Thư viện** (chessdb.cn): ô tick **Gợi ý nước đầu tiên** vẽ mũi tên tím cho nước đứng đầu danh sách. Ô tick **Tra**: tick thì mới tra thư viện cờ trên mạng; bỏ tick thì app
   không gọi mạng và máy không đi theo thư viện (lựa chọn được nhớ). Khi tick: danh sách các nước của thư viện cờ trên mạng
   [chessdb.cn](https://chessdb.cn/query_en/) cho thế đang xem: điểm (theo bên Đỏ), % thắng của bên đi, ghi chú của
   thư viện, theo đúng thứ tự thư viện trả về; nước đầu tiên (nước máy sẽ đi) tô xanh. Bấm một nước để xem mũi tên, bấm đúp để đi.
@@ -131,7 +147,7 @@ Trên Linux/macOS, nếu file engine chưa có quyền thực thi, chương trì
     như thường. Lựa chọn được nhớ giữa các lần mở app.
   - Dùng API `http://www.chessdb.cn/chessdb.php?action=queryall&board=<FEN>` (cần mạng). Kết quả được nhớ trong lúc
     chạy app nên mỗi thế cờ chỉ hỏi một lần. Đặt `CHESSDB_URL` để dùng địa chỉ khác.
-- **📋 Duyệt các nước…**: liệt kê mọi nước hợp lệ của thế cờ hiện tại và chấm điểm từng nước bằng engine
+- Tab **Duyệt nước đi**: liệt kê mọi nước hợp lệ của thế cờ hiện tại và chấm điểm từng nước bằng engine
   (`go depth N searchmoves <nước>`):
   1. Lượt 1: mỗi nước ở độ sâu 10.
   2. Lượt 2: mỗi nước ở độ sâu 20, theo thứ tự điểm lượt 1 từ tốt đến kém.
@@ -139,7 +155,7 @@ Trên Linux/macOS, nếu file engine chưa có quyền thực thi, chương trì
 
   Hai độ sâu chỉnh được trước khi bắt đầu. Điểm hiển thị theo bên Đỏ, bảng xếp theo nước tốt nhất cho bên đang đi.
   Bấm một nước để hiện mũi tên trên bàn, bấm đúp để đi nước đó. Có thể Dừng / Tiếp tục; đổi thế cờ thì kết quả cũ
-  được giữ và hiện lại khi đi lại về đúng thế đó. Đóng cửa sổ là dừng duyệt.
+  được giữ và hiện lại khi đi lại về đúng thế đó. Chuyển tab thì vẫn duyệt tiếp.
 - **⚙ Cài đặt** (cạnh tiêu đề Engine Pikafish): chỉnh Threads (số luồng CPU) và Hash (16 MB – 8 GB).
   Bấm "Áp dụng" là có hiệu lực ngay (nếu máy đang nghĩ, lượt đó dừng lại rồi chạy tiếp với cấu hình mới).
   Cấu hình được lưu lại cho lần mở app sau.
@@ -171,7 +187,7 @@ Nút **▶ Chơi trên Ziga** (khung chức năng) mở [zigavn.com](https://zig
   # Ván cờ tướng (co_tuong)
   FEN: rnbakabnr/9/1c5c1/p1p1p1p1p/9/9/P1P1P1P1P/1C5C1/9/RNBAKABNR w - - 0 1
   Moves: h2e2 h9g7
-  # Nhật ký: 1. C2=5 n8+7
+  # Nhật ký: 1. C2=5 2. n8+7
   ```
 
   Khi mở, chương trình đi lại từng nước và báo lỗi nếu có nước không hợp lệ. Cũng mở được file chỉ chứa một dòng FEN.
@@ -190,12 +206,15 @@ Hoặc chỉ định font riêng: `XIANGQI_FONT=/đường/dẫn/font.ttf cargo 
 ## Cấu trúc
 
 - `src/game.rs`: luật cờ, sinh nước đi, chiếu tướng, ký hiệu nước đi (Việt Nam và UCI), FEN, kiểm tra thế xếp, lưu/mở ván, test.
+- `src/analysis.rs`: các phương án gợi ý của engine.
 - `src/app.rs`: giao diện egui (vẽ bàn cờ, click, bảng điều khiển, nhật ký, điều khiển engine).
 - `src/cloudbook.rs`: hỏi thư viện cờ chessdb.cn (luồng riêng, lưu đệm theo FEN).
 - `src/kypho.rs`: kỳ phổ (cây phương án kèm ghi chú), đọc/ghi file `.kypho`.
 - `src/record.rs`: biên bản ván đấu, đọc/ghi phần đầu file lưu.
 - `src/review.rs`: chấm điểm ván (đánh giá thế cờ sau từng nước trong cây).
 - `src/tree.rs`: cây nước đi (các nhánh), bố cục nhật ký.
+- `src/rules.rs`: luật chiếu mãi, bắt mãi, lặp thế cờ, hoà vì ít quân.
+- `src/sound.rs`: hiệu ứng và nhạc nền, file trong `assets/sound/` (tạo bằng `tools/make_sounds.py` của app Kotlin).
 - `src/survey.rs`: duyệt và chấm điểm mọi nước của một thế cờ (ba lượt).
 - `src/engine.rs`: chạy PikaRust/Pikafish như tiến trình con, giao tiếp qua giao thức UCI.
 - `src/ziga/`: chơi trên Ziga: mở trình duyệt và nghe dữ liệu (`browser.rs`), dựng lại ván (`recorder.rs`), lưu (`mod.rs`).
@@ -205,13 +224,13 @@ Hoặc chỉ định font riêng: `XIANGQI_FONT=/đường/dẫn/font.ttf cargo 
 
 ```bash
 bash packaging/build-deb.sh          # tạo dist/co-tuong_<phiên bản>_amd64.deb
-sudo apt install ./dist/co-tuong_0.3.1_amd64.deb
+sudo apt install ./dist/co-tuong_0.5.2_amd64.deb
 ```
 
 Gói cài app vào `/opt/co-tuong/` (kèm `pikafish-engine/` gồm Pikafish và `pikafish.nnue`), lệnh `co-tuong`,
 mục **Cờ tướng** trong menu ứng dụng (nhóm Trò chơi) và biểu tượng từ `icon/chinese_chess.ico`.
 Gỡ: `sudo apt remove co-tuong`. Cấu hình của app (cấp độ, Threads/Hash…) nằm ở `~/.local/share/co_tuong/`.
 Đổi biểu tượng thì chỉ cần thay file `.ico` rồi chạy lại script (`icon/chinese_chess.png`, dùng cho cửa sổ app, được tạo lại từ đó).
-Script cần `cargo`, `dpkg-deb` và ImageMagick (`convert`). Phiên bản gói lấy từ `version` trong `Cargo.toml`.
+Script cần `cargo`, `dpkg-deb`, `libasound2-dev` và ImageMagick (`convert`). Phiên bản gói lấy từ `version` trong `Cargo.toml`.
 Pikafish được phân phối theo GPL-3 (thông tin trong `/usr/share/doc/co-tuong/copyright`).
 

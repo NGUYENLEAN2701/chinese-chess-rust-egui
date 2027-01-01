@@ -4,27 +4,32 @@ use eframe::egui::{
     self, Align2, Color32, FontFamily, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2,
 };
 
+use crate::analysis::{self, Analysis};
 use crate::cloudbook::{self, BookResult, CloudBook, Entry};
 use crate::engine::{self, Engine, Event, Info, Limit, Options, Score};
 use crate::kypho::{KNodeId, Kypho, KYPHO_EXT};
 use crate::record::{GameInfo, Outcome};
 use crate::review::{self, Mark, Review};
+use crate::sound::{Sfx, Sounds, Volume};
 use crate::survey::{self, Phase, Survey};
 use crate::tree::{Folded, MoveTree, NodeId, Token};
 use crate::ziga::{self, Ziga};
 
 /// Khoá lưu cấu hình engine trong bộ nhớ của eframe.
 const OPTIONS_KEY: &str = "engine_options";
+const SOUND_KEY: &str = "sound";
 const BOOK_KEY: &str = "book_follow";
 const HIDE_EVAL_KEY: &str = "hide_engine_eval";
 const LEVEL_KEY: &str = "level";
+const HINTS_KEY: &str = "engine_hints";
+const TOOL_KEY: &str = "log_tool";
 const ZIGA_DIR_KEY: &str = "ziga_dir";
 const ZIGA_WATCHED_KEY: &str = "ziga_save_watched";
 /// Đánh dấu đã nới cửa sổ cho bố cục có khung nhật ký riêng.
 const LAYOUT_KEY: &str = "layout_log_panel";
 /// Kích thước cửa sổ hợp với bố cục bàn cờ + khung nhật ký + khung chức năng.
 const WIDE_SIZE: Vec2 = Vec2::new(1300.0, 800.0);
-use crate::game::{Board, Game, Kind, Move, Piece, Pos, Ruling, Side, Status, COLS, ROWS, SAVE_EXT};
+use crate::game::{Board, Game, Kind, Move, Piece, Pos, Side, Status, COLS, ROWS, SAVE_EXT};
 
 const BOARD_BG: Color32 = Color32::from_rgb(222, 184, 135);
 const LINE: Color32 = Color32::from_rgb(90, 55, 25);
@@ -34,34 +39,33 @@ const BLACK: Color32 = Color32::from_rgb(30, 30, 30);
 const HINT: Color32 = Color32::from_rgb(40, 150, 60);
 const LAST_MOVE: Color32 = Color32::from_rgb(40, 110, 220);
 const HINT_ARROW: Color32 = Color32::from_rgba_premultiplied(200, 120, 0, 200);
+/// Màu của từng phương án gợi ý, dùng chung cho mũi tên và vạch đầu dòng.
+const LINE_COLORS: [Color32; analysis::MAX_LINES as usize] =
+    [Color32::from_rgb(46, 125, 240), Color32::from_rgb(47, 163, 107), Color32::from_rgb(217, 138, 31)];
+const BOOK_ARROW: Color32 = Color32::from_rgb(154, 69, 214);
+const BOOK_TEXT: Color32 = Color32::from_rgb(178, 112, 230);
+/// Chữ bên Đỏ ở những chỗ chữ nhỏ trên nền tối.
+const RED_TEXT: Color32 = Color32::from_rgb(235, 90, 80);
+const RED_ARROW: Color32 = Color32::from_rgb(210, 31, 18);
+const BLACK_ARROW: Color32 = Color32::from_rgb(16, 22, 20);
 
-/// Ai cầm quân bên nào.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Mode {
-    TwoPlayers,
-    HumanRed,
-    HumanBlack,
-    EngineVsEngine,
+/// Phần đang mở ở nửa dưới khung nhật ký.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Tool {
+    Survey,
+    Kypho,
+    Book,
 }
 
-impl Mode {
-    const ALL: [Mode; 4] = [Mode::TwoPlayers, Mode::HumanRed, Mode::HumanBlack, Mode::EngineVsEngine];
+impl Tool {
+    const ALL: [(Tool, &'static str); 3] =
+        [(Tool::Survey, "Duyệt nước đi"), (Tool::Kypho, "Kỳ phổ"), (Tool::Book, "Thư viện")];
 
-    fn name(self) -> &'static str {
+    fn config(self) -> &'static str {
         match self {
-            Mode::TwoPlayers => "Hai người",
-            Mode::HumanRed => "Bạn cầm Đỏ, máy cầm Đen",
-            Mode::HumanBlack => "Bạn cầm Đen, máy cầm Đỏ",
-            Mode::EngineVsEngine => "Máy đấu máy",
-        }
-    }
-
-    fn engine_plays(self, side: Side) -> bool {
-        match self {
-            Mode::TwoPlayers => false,
-            Mode::HumanRed => side == Side::Black,
-            Mode::HumanBlack => side == Side::Red,
-            Mode::EngineVsEngine => true,
+            Tool::Survey => "survey",
+            Tool::Kypho => "kypho",
+            Tool::Book => "book",
         }
     }
 }
@@ -155,8 +159,6 @@ fn trim_float(x: f32) -> String {
 enum SearchKind {
     /// Máy tìm nước để đi.
     Play,
-    /// Gợi ý nước đi cho người chơi.
-    Hint,
     /// Phân tích liên tục: `go infinite`, hoặc với engine không in `info` dần
     /// (PikaRust) thì chạy `go depth 1, 2, 3...` nối tiếp nhau.
     Analysis,
@@ -179,6 +181,8 @@ struct Search {
     key: Vec<String>,
     turn: Side,
     limit: Limit,
+    /// Số phương án đã xin (MultiPV).
+    lines: u32,
     /// Nước duy nhất được xét ở gốc (`searchmoves`), dùng cho Survey.
     target: Option<String>,
     /// Dòng `info` gần nhất của lượt tìm này.
@@ -252,9 +256,15 @@ enum KyphoFileAction {
 }
 
 pub struct App {
-    /// Kỳ phổ đang soạn / xem (cửa sổ "Kỳ phổ").
-    kypho: Option<Kypho>,
-    kypho_open: bool,
+    /// Phần đang mở ở nửa dưới khung nhật ký.
+    tool: Tool,
+    /// Kỳ phổ đang soạn / xem.
+    kypho: Kypho,
+    /// Thế cờ trên bàn (và có trong kỳ phổ không) ở lần dò gần nhất, xem `follow_kypho`.
+    kypho_followed: Option<(Vec<String>, bool)>,
+    kypho_notes_open: bool,
+    /// Nước xa nhất trên đường đang xem của kỳ phổ, để nút ▶ đi lại đúng đường vừa lùi.
+    kypho_ahead: Option<KNodeId>,
     kypho_path: Option<std::path::PathBuf>,
     kypho_status: Option<String>,
     kypho_confirm: Option<KyphoFileAction>,
@@ -262,8 +272,6 @@ pub struct App {
     kypho_expanded: Option<KNodeId>,
     /// Ẩn đánh giá / biến chính của các lượt máy tự tính nước (để người chơi không thấy).
     hide_engine_eval: bool,
-    /// Lý do hoà (hiện ở dòng trạng thái khi ván hoà).
-    draw_reason: &'static str,
     /// Thư viện cờ trên mạng (chessdb.cn).
     book: CloudBook,
     /// Có dùng thư viện cờ không (tắt thì không gọi mạng).
@@ -271,6 +279,8 @@ pub struct App {
     /// Máy đi theo thư viện khi cầm bên Đỏ / bên Đen (rồi mới tới engine).
     book_red: bool,
     book_black: bool,
+    /// Vẽ mũi tên nước đầu tiên của thư viện.
+    book_hint: bool,
     /// Thế cờ mà thư viện không có nước nào: để engine tự tìm.
     book_skip: Option<Vec<String>>,
     /// Đang chờ thư viện trả lời cho nước máy đi.
@@ -293,23 +303,29 @@ pub struct App {
     /// Có font chữ Hán trong hệ thống hay không.
     has_cjk: bool,
     use_hanzi: bool,
+    sounds: Sounds,
     scroll_log_to_end: bool,
 
-    mode: Mode,
+    /// Máy cầm bên Đỏ / bên Đen.
+    engine_red: bool,
+    engine_black: bool,
     level: Level,
     engine: Option<Engine>,
     engine_path: String,
     engine_status: String,
     search: Option<Search>,
+    /// Đang tick gợi ý: phân tích liên tục thế đang xem.
     analyze: bool,
+    /// Số phương án gợi ý (0 - 3).
+    hints: u32,
+    analysis: Option<Analysis>,
     /// Độ sâu phân tích sâu nhất đã xong cho một thế cờ (khi tăng dần độ sâu).
     analysis_done: Option<(Vec<String>, u32)>,
-    hint_requested: bool,
+    /// Nước vừa bấm chọn trong một danh sách: chỉ vẽ mũi tên của nước này.
     hint: Option<Move>,
 
     /// Duyệt và chấm điểm mọi nước của thế cờ.
     survey: Option<Survey>,
-    survey_open: bool,
     survey_shallow: u32,
     survey_deep: u32,
 
@@ -355,19 +371,26 @@ impl App {
         let fit_window = cc.storage.and_then(|s| s.get_string(LAYOUT_KEY)).is_none();
         let book_cfg = cc.storage.and_then(|s| s.get_string(BOOK_KEY)).unwrap_or_default();
         let repaint_ctx = cc.egui_ctx.clone();
+        let hints_cfg = cc.storage.and_then(|s| s.get_string(HINTS_KEY)).unwrap_or_default();
         let mut app = App {
-            kypho: None,
-            kypho_open: false,
+            tool: {
+                let saved = cc.storage.and_then(|s| s.get_string(TOOL_KEY)).unwrap_or_default();
+                Tool::ALL.iter().map(|t| t.0).find(|t| t.config() == saved).unwrap_or(Tool::Survey)
+            },
+            kypho: Kypho::new(Board::initial(), Side::Red),
+            kypho_followed: None,
+            kypho_notes_open: false,
+            kypho_ahead: None,
             kypho_path: None,
             kypho_status: None,
             kypho_confirm: None,
             kypho_expanded: None,
             hide_engine_eval: cc.storage.and_then(|s| s.get_string(HIDE_EVAL_KEY)).as_deref() == Some("1"),
-            draw_reason: "",
             book: CloudBook::new(move || repaint_ctx.request_repaint()),
             book_enabled: book_cfg.split_whitespace().any(|w| w == "on"),
             book_red: book_cfg.contains("red"),
             book_black: book_cfg.contains("black"),
+            book_hint: book_cfg.contains("hint"),
             book_skip: None,
             book_waiting: false,
             fit_window,
@@ -386,8 +409,13 @@ impl App {
             flipped: false,
             has_cjk,
             use_hanzi: has_cjk,
+            sounds: Sounds::new(
+                cc.storage.and_then(|s| s.get_string(SOUND_KEY)).map(|s| Volume::from_config(&s)).unwrap_or_default(),
+                cc.egui_ctx.clone(),
+            ),
             scroll_log_to_end: false,
-            mode: Mode::HumanRed,
+            engine_red: false,
+            engine_black: true,
             level: cc
                 .storage
                 .and_then(|s| s.get_string(LEVEL_KEY))
@@ -400,12 +428,12 @@ impl App {
                 .unwrap_or_default(),
             engine_status: String::from("Chưa kết nối engine"),
             search: None,
-            analyze: false,
+            analyze: hints_cfg.split_whitespace().any(|w| w == "on"),
+            hints: hints_cfg.split_whitespace().find_map(|w| w.parse().ok()).unwrap_or(analysis::MAX_LINES).min(analysis::MAX_LINES),
+            analysis: None,
             analysis_done: None,
-            hint_requested: false,
             hint: None,
             survey: None,
-            survey_open: false,
             survey_shallow: survey::DEFAULT_SHALLOW,
             survey_deep: survey::DEFAULT_DEEP,
             info: GameInfo::default(),
@@ -430,7 +458,7 @@ impl App {
         } else {
             app.engine_status =
                 "Không tìm thấy engine (PikaRust/Pikafish). Mở \"Đường dẫn engine\" để chọn file.".to_string();
-            app.mode = Mode::TwoPlayers;
+            app.stop_playing();
         }
         app
     }
@@ -477,7 +505,7 @@ impl App {
         self.engine = None;
         self.search = None;
         self.analysis_done = None;
-        self.hint_requested = false;
+        self.analysis = None;
         self.engine_status = String::from("Chưa kết nối engine");
     }
 
@@ -485,7 +513,6 @@ impl App {
     fn on_position_changed(&mut self) {
         self.clear_selection();
         self.hint = None;
-        self.hint_requested = false;
         self.scroll_log_to_end = true;
         self.engine_go_here = false;
         // Nước đang xem nằm trong nhánh phụ bị ẩn thì hiện nhánh đó ra.
@@ -506,7 +533,34 @@ impl App {
     /// Máy có được đi ở thế cờ đang xem không. Khi đang xem lại giữa ván thì máy
     /// chờ, trừ khi người dùng bấm "Cho máy đi từ đây".
     fn engine_to_move(&self) -> bool {
-        self.mode.engine_plays(self.game.turn) && (self.at_line_end() || self.engine_go_here)
+        self.engine_plays(self.game.turn) && (self.at_line_end() || self.engine_go_here)
+    }
+
+    fn engine_plays(&self, side: Side) -> bool {
+        match side {
+            Side::Red => self.engine_red,
+            Side::Black => self.engine_black,
+        }
+    }
+
+    fn set_engine_plays(&mut self, side: Side, on: bool) {
+        match side {
+            Side::Red => self.engine_red = on,
+            Side::Black => self.engine_black = on,
+        }
+        self.clear_selection();
+        // Tick giữa ván (đang xem lại) nghĩa là muốn máy đi từ đúng chỗ này.
+        self.engine_go_here = on && self.game.turn == side;
+        // Máy cầm mỗi bên Đỏ thì xoay bàn cho người chơi ngồi phía dưới. Bỏ tick hết thì giữ nguyên.
+        if self.engine_red || self.engine_black {
+            self.flipped = self.engine_red && !self.engine_black;
+        }
+    }
+
+    /// Trả bàn cờ về cho người (giữ nguyên chiều bàn cờ).
+    fn stop_playing(&mut self) {
+        self.engine_red = false;
+        self.engine_black = false;
     }
 
     fn follows_book(&self, side: Side) -> bool {
@@ -552,27 +606,27 @@ impl App {
 
     /// Danh sách nước của thư viện cờ cho thế đang xem, và hai ô tick cho máy đi theo thư viện.
     fn book_panel(&mut self, ui: &mut egui::Ui) {
-        ui.checkbox(&mut self.book_enabled, "📚 Thư viện cờ (chessdb.cn)").on_hover_text(
-            "Tick để tra thư viện cờ trên mạng (cần kết nối mạng). Bỏ tick thì app không gọi mạng \
-             và máy không đi theo thư viện.",
+        ui.checkbox(&mut self.book_enabled, "Tra chessdb.cn").on_hover_text(
+            "Tick để tra thư viện cờ trên mạng (cần kết nối mạng): thế cờ đang xem được gửi tới chessdb.cn. \
+             Bỏ tick thì app không gọi mạng và máy không đi theo thư viện.",
         );
         if !self.book_enabled {
+            ui.label(egui::RichText::new("Tick để hỏi thư viện cờ trên mạng.").small().weak());
             return;
         }
-        ui.indent("cloud_book", |ui| {
-                ui.horizontal(|ui| {
-                    ui.label("Máy đi theo thư viện:");
-                    ui.checkbox(&mut self.book_red, egui::RichText::new("Đỏ").color(RED));
-                    ui.checkbox(&mut self.book_black, "Đen");
-                })
-                .response
-                .on_hover_text(
-                    "Khi máy cầm bên được tick, máy đi nước đầu tiên trong danh sách của thư viện; \
-                     thư viện không có thế cờ này thì engine tự tìm",
-                );
-                if self.setup.is_some() {
-                    return;
-                }
+        ui.checkbox(&mut self.book_hint, egui::RichText::new("Gợi ý nước đầu tiên").color(BOOK_TEXT))
+            .on_hover_text("Vẽ mũi tên tím cho nước đứng đầu danh sách, đi tới thế nào vẽ thế đó");
+        ui.horizontal(|ui| {
+            ui.label("Máy đi theo thư viện:");
+            ui.checkbox(&mut self.book_red, egui::RichText::new("Đỏ").color(RED));
+            ui.checkbox(&mut self.book_black, "Đen");
+        })
+        .response
+        .on_hover_text(
+            "Khi máy cầm bên được tick, máy đi nước đầu tiên trong danh sách của thư viện; \
+             thư viện không có thế cờ này thì engine tự tìm",
+        );
+        {
                 let fen = self.game.fen();
                 let turn = self.game.turn;
                 if self.game.status != Status::Playing {
@@ -616,7 +670,7 @@ impl App {
                         );
                         egui::ScrollArea::vertical()
                             .id_salt("book_scroll")
-                            .max_height(240.0)
+                            .auto_shrink([false, false])
                             .show(ui, |ui| {
                                 egui::Grid::new("book_grid").num_columns(4).striped(true).spacing([10.0, 3.0]).show(ui, |ui| {
                                     for h in ["Nước", "Điểm", "Thắng", "Ghi chú"] {
@@ -659,7 +713,32 @@ impl App {
                 {
                     self.play_move(mv);
                 }
-            });
+        }
+    }
+
+    /// Mũi tên của thư viện cờ, nếu đang tick gợi ý. Đang chọn riêng một nước, tới lượt máy,
+    /// hay đang đánh trên Ziga thì không vẽ.
+    fn book_arrow(&mut self) -> Option<Move> {
+        if !self.book_enabled
+            || !self.book_hint
+            || self.hint.is_some()
+            || self.game.status != Status::Playing
+            || self.engine_to_move()
+            || self.ziga.playing()
+        {
+            return None;
+        }
+        let Entry::Done(BookResult::Moves(moves)) = self.book.lookup(&self.game.fen()) else { return None };
+        let mv = Move::from_uci(&moves.first()?.uci)?;
+        self.game.legal_moves_from(mv.from).contains(&mv.to).then_some(mv)
+    }
+
+    /// Kết quả phân tích của đúng thế đang xem, nếu đang tick gợi ý.
+    fn current_analysis(&self) -> Option<&Analysis> {
+        if !self.analyze || self.ziga.playing() {
+            return None;
+        }
+        self.analysis.as_ref().filter(|a| a.key == self.search_key())
     }
 
     /// Đi một nước ở thế đang xem: nếu nước đó đã có trong cây thì đi theo nhánh cũ,
@@ -668,28 +747,46 @@ impl App {
         if !self.game.play(mv) {
             return false;
         }
-        let rec = self.game.history.last().expect("vừa đi một nước");
-        let id = self.tree.add(self.cursor, mv, rec.notation.clone(), rec.suffix());
-        self.cursor = Some(id);
+        self.cursor = self.tree.add_last(self.cursor, &self.game);
+        self.move_sound();
         self.on_position_changed();
         self.check_engine_game_end();
         true
     }
 
-    /// Ván máy đấu máy: xử hoà khi thế cờ lặp lại 4 lần (không cần liên tục) hoặc
-    /// 40 nước liền (mỗi bên 40 lượt) không ăn quân. Ván kết thúc (hoà hay chiếu bí)
-    /// thì chuyển về chế độ 2 người và ghi kết quả vào biên bản.
-    fn check_engine_game_end(&mut self) {
-        /// 40 nước = 80 lượt đi (Đỏ và Đen mỗi bên 40 lượt).
-        const NO_CAPTURE_PLIES: usize = 80;
-        if self.mode != Mode::EngineVsEngine {
-            return;
+    /// Tiếng đi hoặc ăn quân của nước vừa tới, rồi thêm ting khi chiếu, tèng teng khi thắng,
+    /// tùng tùng khi hoà.
+    fn move_sound(&mut self) {
+        let Some(rec) = self.game.history.last() else { return };
+        let first = if rec.captured.is_some() { Sfx::Capture } else { Sfx::Move };
+        let second = match self.game.status {
+            Status::Won(_) => Some((Sfx::Mate, 220)),
+            Status::Draw => Some((Sfx::Draw, 220)),
+            Status::Playing if rec.check => Some((Sfx::Check, 110)),
+            Status::Playing => None,
+        };
+        self.sounds.play(first, 0);
+        if let Some((sfx, delay)) = second {
+            self.sounds.play(sfx, delay);
         }
-        // Lặp lại thế cờ lần 4 (hoà / trường chiếu / trường tróc) đã được xét ngay khi đi quân
-        // (áp dụng mọi chế độ); ở đây chỉ thêm luật 40 nước không ăn quân cho máy đấu máy.
-        if self.game.status == Status::Playing && self.game.plies_without_capture() >= NO_CAPTURE_PLIES {
-            self.game.status = Status::Draw;
-            self.draw_reason = "40 nước không ăn quân";
+    }
+
+    /// Chuyển tới một thế khác trong nhật ký, có tiếng quân nếu chỉ tiến hoặc lùi một nước.
+    fn step_to(&mut self, target: Option<NodeId>) {
+        let old = self.cursor;
+        self.goto(target);
+        if target.is_some_and(|id| self.tree.node(id).parent == old) {
+            self.move_sound();
+        } else if old.is_some_and(|id| self.tree.node(id).parent == target) {
+            self.sounds.play(Sfx::Move, 0);
+        }
+    }
+
+    /// Ván máy đấu máy kết thúc (chiếu bí, hoà hay bị xử theo luật) thì chuyển về chế độ
+    /// 2 người và ghi kết quả vào biên bản.
+    fn check_engine_game_end(&mut self) {
+        if !(self.engine_red && self.engine_black) {
+            return;
         }
         let outcome = match self.game.status {
             Status::Playing => return,
@@ -697,8 +794,7 @@ impl App {
             Status::Won(Side::Black) => Outcome::BlackWins,
             Status::Draw => Outcome::Draw,
         };
-        // Đổi chế độ trực tiếp (không qua set_mode) để giữ nguyên chiều bàn cờ.
-        self.mode = Mode::TwoPlayers;
+        self.stop_playing();
         if self.info.result == Outcome::Unknown {
             self.info.result = outcome;
         }
@@ -718,7 +814,7 @@ impl App {
         }
         let mut game = Game::from_position(self.game.start_board.clone(), self.game.start_turn);
         for id in self.tree.path(target) {
-            let ok = game.play(self.tree.node(id).mv);
+            let ok = game.replay(self.tree.node(id).mv);
             debug_assert!(ok, "nước trong cây phải hợp lệ");
         }
         self.game = game;
@@ -779,6 +875,7 @@ impl App {
             .filter(|sv| sv.key == key)
             .and_then(|sv| sv.next_job(engine.flavor.reports_progress()));
         let playing = self.game.status == Status::Playing;
+        let lines_for = |kind| if kind == SearchKind::Analysis { self.hints.max(1) } else { 1 };
         // (loại lượt tìm, giới hạn, nước cho searchmoves, thế cờ cần tìm, bên đi ở thế đó)
         let here = |kind, limit, target| Some((kind, limit, target, key.clone(), turn));
         let wanted: Option<Wanted> =
@@ -786,8 +883,6 @@ impl App {
                 None
             } else if playing && engine_to_move {
                 here(SearchKind::Play, self.level.limit(), None)
-            } else if playing && self.hint_requested {
-                here(SearchKind::Hint, Limit::MoveTime(1500), None)
             } else if let (true, Some((mv, limit))) = (playing, survey_job) {
                 here(SearchKind::Survey, limit, Some(mv))
             } else if let Some((job, depth)) = review_job {
@@ -802,7 +897,8 @@ impl App {
         match &mut self.search {
             Some(s) => {
                 let still_wanted = wanted.as_ref().map(|w| (w.0, w.2.as_deref(), &w.3))
-                    == Some((s.kind, s.target.as_deref(), &s.key));
+                    == Some((s.kind, s.target.as_deref(), &s.key))
+                    && s.lines == lines_for(s.kind);
                 if !still_wanted && !s.stop_sent {
                     engine.stop();
                     s.stop_sent = true;
@@ -810,12 +906,20 @@ impl App {
             }
             None => {
                 if let Some((kind, limit, target, key, turn)) = wanted {
-                    engine.go(&key[0], &key[1..], limit, target.as_deref());
+                    let lines = lines_for(kind);
+                    engine.go(&key[0], &key[1..], limit, target.as_deref(), lines);
+                    if kind == SearchKind::Analysis {
+                        match &mut self.analysis {
+                            Some(a) if a.key == key => a.restart(lines),
+                            a => *a = Some(Analysis::new(key.clone(), lines)),
+                        }
+                    }
                     self.search = Some(Search {
                         kind,
                         key,
                         turn,
                         limit,
+                        lines,
                         target,
                         last_info: None,
                         stop_sent: false,
@@ -868,7 +972,7 @@ impl App {
         // Lưu nhánh chứa thế đang xem, đi tiếp theo nhánh chính tới cuối.
         let mut line = Game::from_position(self.game.start_board.clone(), self.game.start_turn);
         for id in self.tree.path(self.tree.line_end(self.cursor)) {
-            line.play(self.tree.node(id).mv);
+            line.replay(self.tree.node(id).mv);
         }
         let text = self.info.compose(&line.to_save_text());
         self.file_status = Some(match std::fs::write(&path, text) {
@@ -959,8 +1063,8 @@ impl App {
     fn show_ziga_game(&mut self) {
         let Some(last) = self.ziga.last.take() else { return };
         self.setup = None;
-        // Chế độ hai người, để máy không tự đi tiếp từ cuối ván.
-        self.set_mode(Mode::TwoPlayers);
+        // Trả bàn cờ về cho người, để máy không tự đi tiếp từ cuối ván.
+        self.stop_playing();
         self.flipped = last.my_side == Some(Side::Black);
         let moves = last.game.history.len();
         self.load_game(last.game);
@@ -1007,7 +1111,6 @@ impl App {
     fn start_setup(&mut self) {
         self.clear_selection();
         self.hint = None;
-        self.hint_requested = false;
         self.setup = Some(Setup::new(self.game.board.clone(), self.game.turn));
     }
 
@@ -1114,6 +1217,9 @@ impl App {
             self.setup = None;
             self.current_file = None;
             self.load_game(game);
+            if self.game.status == Status::Draw {
+                self.sounds.play(Sfx::Draw, 0); // xếp ra thế đã hoà sẵn
+            }
         } else if cancel {
             self.setup = None;
         }
@@ -1123,6 +1229,7 @@ impl App {
         match ev {
             Event::Ready(name) => self.engine_status = format!("Đã kết nối: {name}"),
             Event::Info(info) => {
+                let key = self.search_key();
                 if let Some(s) = &mut self.search
                     && !s.stop_sent
                 {
@@ -1138,6 +1245,15 @@ impl App {
                             sv.live(target, &info, &self.game);
                         }
                         s.last_info = Some(info);
+                        return;
+                    }
+                    if s.kind == SearchKind::Analysis
+                        && s.key == key
+                        && let Some(a) = &mut self.analysis
+                    {
+                        a.add(info.clone(), &self.game);
+                    }
+                    if info.multipv != 1 {
                         return;
                     }
                     let score = if s.turn == Side::Red { info.score } else { info.score.negate() };
@@ -1170,20 +1286,18 @@ impl App {
                     }
                     return;
                 }
+                if s.kind == SearchKind::Analysis
+                    && let Some(a) = &mut self.analysis
+                {
+                    a.flush(&self.game);
+                }
                 if let (SearchKind::Analysis, Limit::Depth(d)) = (s.kind, s.limit) {
                     // Lượt sau sẽ tìm sâu thêm một nấc.
                     self.analysis_done = Some((s.key.clone(), d));
                 }
                 let Some(mv) = mv.as_deref().and_then(Move::from_uci) else { return };
-                match s.kind {
-                    SearchKind::Play if self.engine_to_move() => {
-                        self.play_move(mv);
-                    }
-                    SearchKind::Hint => {
-                        self.hint = Some(mv);
-                        self.hint_requested = false;
-                    }
-                    _ => {}
+                if s.kind == SearchKind::Play && self.engine_to_move() {
+                    self.play_move(mv);
                 }
             }
             Event::Error(msg) => self.engine_status = format!("Lỗi engine: {msg}"),
@@ -1211,19 +1325,14 @@ impl App {
         let Some(id) = self.cursor else { return };
         let mut target = self.tree.node(id).parent;
         // Khi đánh với máy, lùi luôn nước của máy để trả lượt về cho người.
-        if self.mode.engine_plays(self.game.turn.opponent())
-            && self.mode != Mode::EngineVsEngine
+        if self.engine_plays(self.game.turn.opponent())
+            && !self.engine_plays(self.game.turn)
             && let Some(p) = target
         {
             target = self.tree.node(p).parent;
         }
         self.goto(target);
-    }
-
-    fn set_mode(&mut self, mode: Mode) {
-        self.mode = mode;
-        self.flipped = mode == Mode::HumanBlack;
-        self.clear_selection();
+        self.sounds.play(Sfx::Move, 0);
     }
 
     fn on_click(&mut self, pos: Pos) {
@@ -1265,17 +1374,14 @@ impl App {
             }
             Status::Won(side) => {
                 let mut s = format!("{} thắng!", side.name());
-                if let Some(Ruling::Loses(loser, v)) = self.game.ruling() {
-                    s.push_str(&format!(" ({} phạm luật {})", loser.name(), v.name()));
+                if let Some(ruling) = self.game.ruling() {
+                    s.push_str(&format!(" ({ruling})"));
                 }
                 (s, side)
             }
             Status::Draw => {
-                let reason = match self.game.ruling() {
-                    Some(_) => "thế cờ lặp lại 4 lần",
-                    None => self.draw_reason,
-                };
-                (format!("Hoà! ({reason})"), Side::Red)
+                let reason = self.game.ruling().map_or(String::new(), |r| format!(" ({r})"));
+                (format!("Hoà!{reason}"), Side::Red)
             }
         };
         // Chữ bên Đen dùng màu chữ sáng của giao diện (màu quân đen không đọc được trên nền tối).
@@ -1285,16 +1391,9 @@ impl App {
             (_, Side::Black) => ui.visuals().strong_text_color(),
         };
         ui.label(egui::RichText::new(text).size(18.0).strong().color(color));
-        // Thế cờ vừa lặp lại lần 3: cảnh báo trước lần 4 (lần bị xử).
-        if let Some(warning) = self.game.repetition_warning() {
-            let msg = match warning {
-                Ruling::Draw => "⚠ Thế cờ lặp lại lần 3: lặp lại thêm lần nữa sẽ xử hoà.".to_string(),
-                Ruling::Loses(side, v) => format!(
-                    "⚠ Thế cờ lặp lại lần 3: {} đang {}, lặp lại thêm lần nữa sẽ bị xử thua.",
-                    side.name(),
-                    v.name()
-                ),
-            };
+        // Sắp bị xử chiếu mãi / bắt mãi, hoặc thế cờ sắp lặp đủ số lần để hoà.
+        if let Some(warning) = self.game.warning() {
+            let msg = format!("⚠ {warning}.");
             ui.label(egui::RichText::new(msg).strong().color(Color32::from_rgb(235, 140, 30)));
         }
         ui.add_space(8.0);
@@ -1337,6 +1436,8 @@ impl App {
         );
 
         ui.separator();
+        self.sound_panel(ui);
+        ui.separator();
         self.ziga_panel(ui);
         ui.separator();
         if self.ziga.playing() {
@@ -1344,6 +1445,54 @@ impl App {
             return;
         }
         self.engine_panel(ui);
+    }
+
+    /// Hai thanh âm lượng: nhạc nền và hiệu ứng.
+    fn sound_panel(&mut self, ui: &mut egui::Ui) {
+        fn slider(ui: &mut egui::Ui, label: &str, level: &mut u8) -> egui::Response {
+            ui.label(label);
+            let r = ui.add(egui::Slider::new(level, 0..=100).show_value(false));
+            ui.label(egui::RichText::new(if *level > 0 { format!("{level}%") } else { "Tắt".into() }).small().weak());
+            ui.end_row();
+            r
+        }
+        let (music, effects) = egui::Grid::new("sound")
+            .num_columns(3)
+            .show(ui, |ui| {
+                let volume = &mut self.sounds.volume;
+                (slider(ui, "Nhạc nền", &mut volume.music), slider(ui, "Hiệu ứng", &mut volume.effects))
+            })
+            .inner;
+        if music.changed() || effects.changed() {
+            self.sounds.error = None; // thử mở loa lại
+        }
+        // Cho nghe thử mức vừa chọn: khi thả chuột, hoặc khi chỉnh bằng phím.
+        if effects.drag_stopped() || (effects.changed() && !effects.dragged()) {
+            self.sounds.play(Sfx::Move, 0);
+        }
+        if let Some(e) = &self.sounds.error {
+            ui.label(egui::RichText::new(format!("Không mở được loa: {e}")).small().color(ui.visuals().warn_fg_color));
+        }
+    }
+
+    /// Nửa dưới khung nhật ký: duyệt nước đi, kỳ phổ, thư viện cờ.
+    fn tool_panel(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            for (tool, label) in Tool::ALL {
+                ui.selectable_value(&mut self.tool, tool, egui::RichText::new(label).strong());
+            }
+        });
+        ui.separator();
+        if self.ziga.playing() {
+            ui.label("Tạm nghỉ tới khi xong ván Ziga.");
+            return;
+        }
+        match self.tool {
+            Tool::Survey => self.survey_ui(ui),
+            Tool::Kypho => self.kypho_ui(ui),
+            Tool::Book => self.book_panel(ui),
+        }
     }
 
     /// Nhật ký nước đi dạng cây: dòng FEN xuất phát, nhánh chính, các nhánh phụ thụt lề.
@@ -1368,7 +1517,10 @@ impl App {
         let mut action = None;
 
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("Nhật ký nước đi").strong().heading());
+            ui.label(egui::RichText::new("Nhật ký nước đi").strong().heading()).on_hover_text(
+                "+ tiến   - lui   = ngang   (+/-/2,3,4 trước tên quân: quân trước/sau/giữa cùng cột)\n\
+                 * ăn quân   ' chiếu   \" chiếu bí / hết đường đi",
+            );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let end = self.tree.line_end(self.cursor);
                 let next = self.tree.children(self.cursor).first().copied();
@@ -1387,14 +1539,6 @@ impl App {
                 }
             });
         });
-        ui.label(
-            egui::RichText::new(
-                "+ tiến   - lui   = ngang   (+/-/2,3,4 trước tên quân: quân trước/sau/giữa cùng cột)\n\
-                 * ăn quân   ' chiếu   \" chiếu bí / hết đường đi",
-            )
-                .small()
-                .weak(),
-        );
         let branches = self.tree.branch_points();
         ui.horizontal_wrapped(|ui| {
             // Biên bản ván đấu.
@@ -1407,6 +1551,33 @@ impl App {
                     self.info.fill_now();
                 }
                 self.info_open = true;
+            }
+            let running = self.review.as_ref().is_some_and(|r| r.running);
+            if running {
+                if ui.button("⏸ Dừng chấm").clicked() {
+                    action = Some(Action::ReviewStop);
+                }
+            } else if ui
+                .add_enabled(self.engine.is_some(), egui::Button::new("⚖ Chấm điểm"))
+                .on_hover_text(
+                    "Chấm điểm ván: engine đánh giá thế cờ sau từng nước (cả các nhánh) ở độ sâu đã chọn; \
+                     lần sau chỉ chấm các nước chưa có điểm",
+                )
+                .on_disabled_hover_text("Chưa kết nối engine")
+                .clicked()
+            {
+                action = Some(Action::ReviewStart);
+            }
+            ui.add_enabled(
+                !running,
+                egui::DragValue::new(&mut self.review_depth).range(1..=40),
+            )
+            .on_hover_text("Độ sâu chấm điểm");
+            if self.review.is_some()
+                && !running
+                && ui.small_button("✕").on_hover_text("Xoá điểm đã chấm").clicked()
+            {
+                action = Some(Action::ReviewClear);
             }
             // Hiện / ẩn mọi nhánh phụ. Còn nhánh nào đang hiện thì nút là "ẩn".
             if !branches.is_empty() {
@@ -1423,37 +1594,6 @@ impl App {
                 ui.label(egui::RichText::new(summary).small().weak());
             }
         }
-
-        // Chấm điểm ván.
-        ui.horizontal(|ui| {
-            let running = self.review.as_ref().is_some_and(|r| r.running);
-            if running {
-                if ui.button("⏸ Dừng chấm").clicked() {
-                    action = Some(Action::ReviewStop);
-                }
-            } else if ui
-                .add_enabled(self.engine.is_some(), egui::Button::new("⚖ Chấm điểm"))
-                .on_hover_text(
-                    "Engine đánh giá thế cờ sau từng nước (cả các nhánh) ở độ sâu đã chọn; \
-                     lần sau chỉ chấm các nước chưa có điểm",
-                )
-                .on_disabled_hover_text("Chưa kết nối engine")
-                .clicked()
-            {
-                action = Some(Action::ReviewStart);
-            }
-            ui.label("độ sâu");
-            ui.add_enabled(
-                !running,
-                egui::DragValue::new(&mut self.review_depth).range(1..=40),
-            );
-            if self.review.is_some()
-                && !running
-                && ui.small_button("✕").on_hover_text("Xoá điểm đã chấm").clicked()
-            {
-                action = Some(Action::ReviewClear);
-            }
-        });
         if let Some(r) = &self.review {
             if r.running {
                 ui.add(
@@ -1483,7 +1623,7 @@ impl App {
                     .small()
                     .color(LAST_MOVE),
             );
-            if self.mode.engine_plays(self.game.turn)
+            if self.engine_plays(self.game.turn)
                 && self.game.status == Status::Playing
                 && !self.engine_go_here
                 && self.engine.is_some()
@@ -1495,23 +1635,25 @@ impl App {
         ui.add_space(4.0);
 
         let scroll_to_current = std::mem::take(&mut self.scroll_log_to_end);
-        let offset = usize::from(self.game.start_turn == Side::Black);
-        let rows = self.tree.rows(offset, &self.folded);
+        let rows = self.tree.rows(&self.folded);
         let cursor = self.cursor;
         let weak = ui.visuals().weak_text_color();
         let strong = ui.visuals().strong_text_color();
         let reviewing = self.review.is_some();
-        // Mỗi dòng (nhánh chính lẫn nhánh phụ): số thứ tự | nước Đỏ | ô điểm | nước Đen | ô điểm.
+        // Ván hoà vì lặp thế cờ: tô tím các nước cùng ra thế cờ đó.
+        let repeats = self.tree.drawn_repeats(cursor);
+        let purple = if ui.visuals().dark_mode { Color32::from_rgb(203, 149, 255) } else { Color32::from_rgb(130, 50, 200) };
+        // Mỗi dòng (nhánh chính lẫn nhánh phụ): số | nước Đỏ | ô điểm | số | nước Đen | ô điểm. Mỗi nước
+        // của mỗi bên một số riêng; chỗ rẽ nhánh ghi như 10(2): nước 10, phương án 2.
         // Nhánh phụ thụt vào `INDENT` mỗi cấp; lồng sâu quá bề rộng khung thì cuộn ngang.
         // Ô điểm luôn được chừa sẵn (trống khi chưa chấm), nên chấm điểm xong các cột
         // không dịch chuyển. Ô nước đủ cho ký hiệu dài nhất (ví dụ `+p1+1*'`).
-        let (num_w, move_w) = (30.0, 78.0);
+        let (num_w, move_w) = (34.0, 76.0);
         // Phần còn lại (trừ thanh cuộn và khoảng cách giữa các ô) chia cho hai ô điểm.
-        let free = ui.available_width() - 16.0 - 4.0 * 4.0 - num_w - 2.0 * move_w;
+        let free = ui.available_width() - 16.0 - 5.0 * 4.0 - 2.0 * (num_w + move_w);
         let score_w = (free / 2.0).clamp(40.0, 80.0);
         const ROW_H: f32 = 24.0;
         const INDENT: f32 = 20.0;
-        let start_turn = self.game.start_turn;
         // Ô điểm hiện sau một nước (hoặc sau dòng FEN).
         let score_cell = |ui: &mut egui::Ui, node: Option<NodeId>| {
             let Some(r) = &self.review else {
@@ -1526,9 +1668,7 @@ impl App {
                     Mark::Won(Side::Black) => "Đen thắng".to_string(),
                 };
                 let verdict = node.and_then(|id| {
-                    let ply = self.tree.depth(id) - 1;
-                    let mover = if ply % 2 == 0 { start_turn } else { start_turn.opponent() };
-                    r.verdict(&self.tree, id, mover)
+                    r.verdict(&self.tree, id, self.tree.node(id).side)
                 });
                 match verdict {
                     Some((v, loss)) => (
@@ -1558,15 +1698,19 @@ impl App {
             .show(ui, |ui| {
                 // Dòng FEN thế xuất phát: bấm để về đầu ván.
                 let fen = self.game.start_fen();
+                let mut text = egui::RichText::new(format!("FEN: {fen}")).monospace().small();
+                if repeats.contains(&None) {
+                    text = text.color(purple);
+                }
                 let r = ui
                     .add(
                         egui::Button::selectable(
                             cursor.is_none(),
-                            egui::RichText::new(format!("FEN: {fen}")).monospace().small(),
+                            text,
                         )
-                        .wrap_mode(egui::TextWrapMode::Wrap),
+                        .wrap_mode(egui::TextWrapMode::Truncate),
                     )
-                    .on_hover_text("Thế cờ xuất phát. Bấm để xem; chuột phải để chép FEN.");
+                    .on_hover_text(format!("{fen}\n\nThế cờ xuất phát. Bấm để xem; chuột phải để chép FEN."));
                 if r.clicked() {
                     action = Some(Action::Goto(None));
                 }
@@ -1627,21 +1771,25 @@ impl App {
                                         action = Some(Action::Fold(at));
                                     }
                                 }
-                                Token::Number(ref n) => {
-                                    let text = egui::RichText::new(n).monospace().color(weak);
-                                    left_cell(ui, num_w, ROW_H, |ui| ui.label(text));
-                                }
                                 Token::Gap => {
-                                    let w = move_w + score_w + 4.0;
-                                    left_cell(ui, w, ROW_H, |ui| {
-                                        ui.label(egui::RichText::new("...").monospace().color(weak))
-                                    });
+                                    left_cell(ui, num_w + move_w + score_w + 8.0, ROW_H, |_| {});
                                 }
-                                Token::Move { id, red } => {
+                                Token::Move(id) => {
                                     let node = self.tree.node(id);
                                     let s = format!("{}{}", node.notation, node.suffix);
-                                    let mut text = egui::RichText::new(s).monospace().color(if red { RED } else { strong });
-                                    text = if main { text.size(17.0) } else { text.size(15.0) };
+                                    let color = match node.side {
+                                        _ if repeats.contains(&Some(id)) => purple,
+                                        Side::Red => RED,
+                                        Side::Black => strong,
+                                    };
+                                    let (cell, _) = ui.allocate_exact_size(egui::vec2(num_w, ROW_H), Sense::hover());
+                                    let (label, size, tint) = match self.tree.option_of(id) {
+                                        Some(k) => (format!("{}({k})", node.number), 11.0, ui.visuals().warn_fg_color),
+                                        None => (node.number.to_string(), 13.0, weak),
+                                    };
+                                    ui.painter().text(cell.right_center(), Align2::RIGHT_CENTER, label, FontId::monospace(size), tint);
+                                    let mut text = egui::RichText::new(s).monospace().color(color);
+                                    text = if main { text.size(16.0) } else { text.size(15.0) };
                                     let button = egui::Button::selectable(cursor == Some(id), text);
                                     // Ô rộng cố định, ký hiệu canh trái.
                                     let r = left_cell(ui, move_w, ROW_H, |ui| ui.add(button));
@@ -1652,6 +1800,10 @@ impl App {
                                     r.context_menu(|ui| {
                                         if ui.button("Xem thế cờ sau nước này").clicked() {
                                             action = Some(Action::Goto(Some(id)));
+                                            ui.close();
+                                        }
+                                        if ui.button("Chép FEN sau nước này").clicked() {
+                                            ui.ctx().copy_text(node.fen.clone());
                                             ui.close();
                                         }
                                         if ui
@@ -1678,7 +1830,7 @@ impl App {
             });
 
         match action {
-            Some(Action::Goto(target)) => self.goto(target),
+            Some(Action::Goto(target)) => self.step_to(target),
             Some(Action::Promote(id)) => self.tree.promote(id),
             Some(Action::Delete(id)) => {
                 let parent = self.tree.node(id).parent;
@@ -1702,7 +1854,7 @@ impl App {
             Some(Action::EngineHere) => self.engine_go_here = true,
             Some(Action::ReviewStart) => {
                 let review = self.review.get_or_insert_with(|| Review::new(self.review_depth));
-                review.start(&self.tree, offset, self.review_depth);
+                review.start(&self.tree, self.review_depth);
             }
             Some(Action::ReviewStop) => {
                 if let Some(r) = &mut self.review {
@@ -1821,47 +1973,29 @@ impl App {
 
         let connected = self.engine.is_some();
         ui.add_enabled_ui(connected, |ui| {
-            let mut mode = self.mode;
-            egui::ComboBox::from_label("Chế độ")
-                .selected_text(mode.name())
-                .show_ui(ui, |ui| {
-                    for m in Mode::ALL {
-                        ui.selectable_value(&mut mode, m, m.name());
-                    }
-                });
-            if mode != self.mode {
-                self.set_mode(mode);
-            }
-            self.level_ui(ui);
             ui.horizontal(|ui| {
-                let can_hint = self.game.status == Status::Playing
-                    && !self.engine_to_move();
-                if ui.add_enabled(can_hint, egui::Button::new("Gợi ý nước đi")).clicked() {
-                    self.hint_requested = true;
+                ui.label("Chế độ");
+                for (side, label, color) in [
+                    (Side::Red, "Máy Đỏ", RED_TEXT),
+                    (Side::Black, "Máy Đen", ui.visuals().strong_text_color()),
+                ] {
+                    let mut on = self.engine_plays(side);
+                    if ui.checkbox(&mut on, egui::RichText::new(label).color(color)).changed() {
+                        self.set_engine_plays(side, on);
+                    }
                 }
-                ui.checkbox(&mut self.analyze, "Phân tích");
-            });
+            })
+            .response
+            .on_hover_text("Tick bên nào thì máy cầm bên đó. Không tick bên nào: hai người chơi; tick cả hai: máy đấu máy.");
+            self.level_ui(ui);
+            self.hints_ui(ui);
             ui.checkbox(&mut self.hide_engine_eval, "Ẩn đánh giá khi máy đi").on_hover_text(
                 "Không hiện điểm, độ sâu và biến chính khi máy tính nước của nó (kể cả sau khi máy đã đi), \
                  để người chơi không biết máy định đi gì. Phân tích và gợi ý do bạn bấm vẫn hiện.",
             );
-            if ui
-                .button("📋 Duyệt các nước…")
-                .on_hover_text("Chấm điểm mọi nước đi của thế cờ hiện tại bằng engine")
-                .clicked()
-            {
-                self.survey_open = true;
-            }
         });
-        if ui
-            .button("📖 Kỳ phổ…")
-            .on_hover_text("Soạn / xem kỳ phổ: các phương án nước đi kèm ghi chú, lưu ra file .kypho")
-            .clicked()
-        {
-            self.open_kypho();
-        }
-        if !connected && self.mode != Mode::TwoPlayers {
-            self.mode = Mode::TwoPlayers;
+        if !connected {
+            self.stop_playing();
         }
 
         let thinking = self.search.as_ref().is_some_and(|s| !s.stop_sent);
@@ -1875,7 +2009,6 @@ impl App {
                 ui.spinner();
                 let what = match self.search.as_ref().map(|s| s.kind) {
                     Some(SearchKind::Play) => "Máy đang suy nghĩ…",
-                    Some(SearchKind::Hint) => "Đang tìm gợi ý…",
                     Some(SearchKind::Survey) => "Đang duyệt các nước…",
                     Some(SearchKind::Review) => "Đang chấm điểm ván…",
                     _ => "Đang phân tích…",
@@ -1885,8 +2018,74 @@ impl App {
         }
 
         self.eval_view(ui);
-        ui.add_space(4.0);
-        self.book_panel(ui);
+    }
+
+    /// Dòng "Gợi ý": số phương án, ô tick để phân tích liên tục, rồi từng phương án. Mỗi phương án một
+    /// màu, trùng màu mũi tên trên bàn cờ.
+    fn hints_ui(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            let tick = ui.checkbox(&mut self.analyze, "Gợi ý").on_hover_text(
+                "Phân tích liên tục thế đang xem và vẽ mũi tên các nước tốt nhất (phím H)",
+            );
+            if tick.changed() {
+                self.hint = None;
+            }
+            if ui.add_enabled(self.hints > 0, egui::Button::new("−").small()).clicked() {
+                self.hints -= 1;
+            }
+            ui.label(egui::RichText::new(self.hints.to_string()).strong()).on_hover_text("Số nước gợi ý");
+            if ui.add_enabled(self.hints < analysis::MAX_LINES, egui::Button::new("+").small()).clicked() {
+                self.hints += 1;
+            }
+            let note = match self.current_analysis() {
+                Some(a) if a.depth > 0 => format!("độ sâu {}, {}k thế/s", a.depth, a.nps / 1000),
+                _ if self.game.status != Status::Playing => "ván đã kết thúc".into(),
+                _ if self.analyze => "đang chờ engine".into(),
+                _ => String::new(),
+            };
+            ui.add(egui::Label::new(egui::RichText::new(note).small().weak()).truncate());
+        });
+        if !self.analyze {
+            return;
+        }
+        const ROW_H: f32 = 36.0;
+        let mut clicked = None;
+        let mut play = None;
+        let turn_color = if self.game.turn == Side::Red { RED_TEXT } else { ui.visuals().strong_text_color() };
+        for i in 0..self.hints as usize {
+            // Chưa có kết quả vẫn chừa chỗ, để các mục bên dưới không nhảy.
+            let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ROW_H), Sense::click());
+            let painter = ui.painter_at(rect);
+            let line = self.current_analysis().and_then(|a| a.lines.get(i));
+            if let Some(line) = line {
+                if resp.hovered() || self.hint == Some(line.mv) {
+                    painter.rect_filled(rect, 4.0, ui.visuals().widgets.hovered.weak_bg_fill);
+                }
+                let text = |x: f32, y: f32, s: String, size: f32, color| {
+                    painter.text(rect.left_top() + egui::vec2(x, y), Align2::LEFT_CENTER, s, FontId::monospace(size), color);
+                };
+                text(10.0, 11.0, format_score(Some(line.score), Side::Red), 13.0, ui.visuals().text_color());
+                text(74.0, 11.0, line.words.first().cloned().unwrap_or_default(), 16.0, turn_color);
+                text(10.0, 27.0, line.words[1.min(line.words.len())..].join(" "), 11.0, ui.visuals().weak_text_color());
+                if resp.double_clicked() {
+                    play = Some(line.mv);
+                } else if resp.clicked() {
+                    clicked = Some(line.mv);
+                }
+                let all = line.words.join(" ");
+                resp.on_hover_text(format!("{all}\n\nBấm để chỉ xem mũi tên nước này, bấm đúp để đi."));
+            }
+            let bar = Rect::from_min_size(rect.min + egui::vec2(1.0, 4.0), egui::vec2(4.0, ROW_H - 8.0));
+            painter.rect_filled(bar, 2.0, LINE_COLORS[i]);
+        }
+        if let Some(mv) = clicked {
+            self.hint = if self.hint == Some(mv) { None } else { Some(mv) };
+        }
+        if let Some(mv) = play
+            && !self.engine_to_move()
+        {
+            self.play_move(mv);
+        }
     }
 
     /// Ô đánh giá: luôn hiện. Chưa phân tích thì là độ sâu 0, +0.00 (Cân), thanh nửa đỏ nửa đen.
@@ -1928,48 +2127,59 @@ impl App {
             RED,
         );
         painter.rect_stroke(rect, 3.0, Stroke::new(1.0, Color32::from_gray(110)), StrokeKind::Outside);
+        if self.analyze && self.hints > 0 && self.current_analysis().is_some() {
+            return; // các dòng gợi ý đã ghi biến chính
+        }
         let pv: Vec<&str> = pv.iter().take(8).map(String::as_str).collect();
         ui.label(egui::RichText::new(format!("Biến chính: {}", pv.join(" "))).small());
     }
 
     // ---------------------------------------------------------------- Kỳ phổ
 
-    fn open_kypho(&mut self) {
-        if self.kypho.is_none() {
-            self.kypho = Some(Kypho::new(Board::initial(), Side::Red));
+    /// Bàn cờ đi tới đâu thì kỳ phổ mở tới đó, nếu trong kỳ phổ có thế này. Trả về bàn cờ có đang
+    /// ở đúng thế của kỳ phổ không.
+    fn follow_kypho(&mut self) -> bool {
+        let key = self.search_key();
+        if let Some((followed, on_board)) = &self.kypho_followed
+            && *followed == key
+        {
+            return *on_board;
         }
-        self.kypho_open = true;
-        // Mở kỳ phổ thì chuyển về chế độ hai người (giữ nguyên chiều bàn cờ); vẫn chọn lại
-        // được chế độ đấu với máy / máy đấu máy như thường.
-        self.mode = Mode::TwoPlayers;
-        // Hiện ngay thế cờ đang xem của kỳ phổ lên bàn cờ.
-        let at = self.kypho.as_ref().and_then(|k| k.cursor);
-        self.kypho_show(at);
+        let moves: Vec<Move> = self.game.history.iter().map(|r| r.mv).collect();
+        let found = self.kypho.locate(&self.game.start_board, self.game.start_turn, &moves);
+        if let Some(at) = found {
+            self.kypho.cursor = at;
+        }
+        // Không đi qua đúng đường của kỳ phổ nhưng ra cùng thế cờ thì vẫn dùng được.
+        let on_board = found.is_some() || self.kypho.fen_at(self.kypho.cursor) == self.game.fen();
+        self.kypho_followed = Some((key, on_board));
+        on_board
     }
 
-    /// Chuyển kỳ phổ tới thế sau nước `at` và hiện thế đó trên bàn cờ. Nếu ván trên bàn
-    /// cùng thế xuất phát thì đường đi được thêm vào nhật ký (thành một nhánh), không
-    /// làm mất các nước đã đi; khác thế xuất phát thì bàn cờ được thay bằng thế của kỳ phổ.
+    /// Chuyển kỳ phổ tới thế sau nước `at` và hiện thế đó trên bàn cờ. Nếu ván trên bàn đi qua
+    /// thế xuất phát của kỳ phổ thì đường đi được thêm vào nhật ký (thành một nhánh), không làm mất
+    /// các nước đã đi; không thì bàn cờ được thay bằng thế của kỳ phổ.
     fn kypho_show(&mut self, at: Option<KNodeId>) {
-        let Some(k) = self.kypho.as_mut() else { return };
-        k.cursor = at;
-        let moves: Vec<Move> = k.path(at).iter().map(|&id| k.node(id).mv).collect();
-        let same_start = self.game.start_board == k.start_board && self.game.start_turn == k.start_turn;
-        if same_start {
-            let mut g = Game::from_position(k.start_board.clone(), k.start_turn);
+        // Đang xem kỳ phổ, máy khỏi chen vào.
+        self.stop_playing();
+        self.kypho.cursor = at;
+        self.kypho_followed = None;
+        let line = self.tree.path(self.tree.line_end(self.cursor));
+        let mut moves: Vec<Move> = line.iter().map(|&id| self.tree.node(id).mv).collect();
+        if let Some(offset) = self.kypho.offset_of(&self.game.start_board, self.game.start_turn, &moves) {
+            moves.truncate(offset);
+            moves.extend(self.kypho.path(at).iter().map(|&id| self.kypho.node(id).mv));
+            let mut g = Game::from_position(self.game.start_board.clone(), self.game.start_turn);
             let mut cur = None;
             for mv in moves {
-                let notation = g.board.notation(mv);
-                if !g.play(mv) {
+                if !g.replay(mv) {
                     break;
                 }
-                let suffix = g.history.last().map_or("", |r| r.suffix());
-                cur = Some(self.tree.add(cur, mv, notation, suffix));
+                cur = self.tree.add_last(cur, &g);
             }
-            self.goto(cur);
+            self.step_to(cur);
         } else {
-            let g = k.game_at(at);
-            self.load_game(g);
+            self.load_game(self.kypho.game_at(at));
         }
     }
 
@@ -2008,7 +2218,8 @@ impl App {
         }
         let current = self.tree.path(self.cursor);
         let (start_board, start_turn) = (self.game.start_board.clone(), self.game.start_turn);
-        let Some(k) = self.kypho.as_mut() else { return };
+        let k = &mut self.kypho;
+        self.kypho_followed = None;
         let (mut added, mut skipped) = (0, 0);
         let mut new_cursor = None;
         for line in &lines {
@@ -2046,20 +2257,22 @@ impl App {
     }
 
     fn kypho_file_action(&mut self, action: KyphoFileAction) {
-        if self.kypho.as_ref().is_some_and(|k| k.dirty) && self.kypho_confirm != Some(action) {
+        if self.kypho.dirty && self.kypho_confirm != Some(action) {
             self.kypho_confirm = Some(action);
             return;
         }
         self.kypho_confirm = None;
         match action {
             KyphoFileAction::NewInitial => {
-                self.kypho = Some(Kypho::new(Board::initial(), Side::Red));
+                self.kypho_ahead = None;
+                self.kypho = Kypho::new(Board::initial(), Side::Red);
                 self.kypho_path = None;
                 self.kypho_status = None;
                 self.kypho_show(None);
             }
             KyphoFileAction::NewCurrent => {
-                self.kypho = Some(Kypho::new(self.game.board.clone(), self.game.turn));
+                self.kypho_ahead = None;
+                self.kypho = Kypho::new(self.game.board.clone(), self.game.turn);
                 self.kypho_path = None;
                 self.kypho_status = None;
                 self.kypho_show(None);
@@ -2077,7 +2290,8 @@ impl App {
                     .and_then(|t| Kypho::from_text(&t));
                 match result {
                     Ok(k) => {
-                        self.kypho = Some(k);
+                        self.kypho_ahead = None;
+                        self.kypho = k;
                         self.kypho_status = Some(format!("Đã mở {}", path.display()));
                         self.kypho_path = Some(path);
                         self.kypho_show(None);
@@ -2089,7 +2303,7 @@ impl App {
     }
 
     fn kypho_save(&mut self, save_as: bool) {
-        let Some(k) = self.kypho.as_ref() else { return };
+        let k = &self.kypho;
         let path = match (&self.kypho_path, save_as) {
             (Some(p), false) => p.clone(),
             _ => {
@@ -2116,29 +2330,11 @@ impl App {
         };
         match std::fs::write(&path, k.to_text()) {
             Ok(()) => {
-                if let Some(k) = self.kypho.as_mut() {
-                    k.dirty = false;
-                }
+                self.kypho.dirty = false;
                 self.kypho_status = Some(format!("Đã lưu {}", path.display()));
                 self.kypho_path = Some(path);
             }
             Err(e) => self.kypho_status = Some(format!("Không lưu được: {e}")),
-        }
-    }
-
-    fn kypho_window(&mut self, ctx: &egui::Context) {
-        let mut open = self.kypho_open;
-        // Mở sẵn phía khung nhật ký để không che bàn cờ (bàn cờ dùng để thêm phương án).
-        let right = ctx.content_rect().right();
-        egui::Window::new("📖 Kỳ phổ")
-            .open(&mut open)
-            .default_pos(egui::pos2((right - 620.0).max(0.0), 60.0))
-            .default_width(380.0)
-            .default_height(560.0)
-            .resizable(true)
-            .show(ctx, |ui| self.kypho_ui(ui));
-        if !open {
-            self.kypho_open = false;
         }
     }
 
@@ -2154,9 +2350,11 @@ impl App {
         }
         let mut act = None;
 
-        // Tạo - Mở - Lưu.
-        ui.horizontal(|ui| {
-            ui.menu_button("📄 Tạo ▾", |ui| {
+        let on_board = self.follow_kypho();
+        // Tạo - Mở - Lưu - Thêm.
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 5.0;
+            ui.menu_button("Tạo ▾", |ui| {
                 if ui.button("Từ thế ban đầu").clicked() {
                     act = Some(Act::File(KyphoFileAction::NewInitial));
                     ui.close();
@@ -2166,15 +2364,32 @@ impl App {
                     ui.close();
                 }
             });
-            if ui.button("📂 Mở…").clicked() {
+            if ui.button("Mở…").clicked() {
                 act = Some(Act::File(KyphoFileAction::Open));
             }
-            if ui.button("💾 Lưu").clicked() {
+            let dirty = self.kypho.dirty;
+            let label = if dirty { egui::RichText::new("● Lưu").color(ui.visuals().warn_fg_color) } else { "Lưu".into() };
+            if ui.button(label).on_hover_text(if dirty { "Có thay đổi chưa lưu" } else { "Lưu ra file .kypho" }).clicked() {
                 act = Some(Act::Save(false));
             }
             if ui.button("Lưu thành…").clicked() {
                 act = Some(Act::Save(true));
             }
+            ui.menu_button("Thêm ▾", |ui| {
+                if ui.button("Nhánh đang xem trong nhật ký").clicked() {
+                    act = Some(Act::Merge(false));
+                    ui.close();
+                }
+                if ui.button("Tất cả các nhánh trong nhật ký").clicked() {
+                    act = Some(Act::Merge(true));
+                    ui.close();
+                }
+            })
+            .response
+            .on_hover_text(
+                "Đánh trên bàn cờ rồi bấm đây để thêm các nước đó vào kỳ phổ. \
+                 Nước đã có thì giữ nguyên, nước mới thành phương án mới.",
+            );
         });
         if let Some(pending) = self.kypho_confirm {
             ui.horizontal(|ui| {
@@ -2188,61 +2403,59 @@ impl App {
             });
         }
         if let Some(status) = &self.kypho_status {
-            ui.label(egui::RichText::new(status).small().weak());
-        }
-        if self.kypho.as_ref().is_some_and(|k| k.dirty) {
-            ui.label(egui::RichText::new("● Có thay đổi chưa lưu").small().color(ui.visuals().warn_fg_color));
+            ui.add(egui::Label::new(egui::RichText::new(status).small().weak()).truncate());
         }
 
-        let game_fen = self.game.fen();
         let mut expanded = self.kypho_expanded;
-        let Some(k) = self.kypho.as_mut() else { return };
+        let k = &mut self.kypho;
 
         // Tên và ghi chú chung.
         ui.horizontal(|ui| {
-            ui.label("Tên kỳ phổ:");
-            if ui
-                .add(egui::TextEdit::singleline(&mut k.name).hint_text("Ví dụ: Pháo đầu đối bình phong mã").desired_width(f32::INFINITY))
-                .changed()
-            {
+            let button = if k.notes.trim().is_empty() { "Ghi chú" } else { "Ghi chú ●" };
+            let w = ui.available_width() - 80.0;
+            if ui.add(egui::TextEdit::singleline(&mut k.name).hint_text("Tên kỳ phổ").desired_width(w)).changed() {
                 k.dirty = true;
             }
+            ui.toggle_value(&mut self.kypho_notes_open, button).on_hover_text("Ghi chú chung của kỳ phổ");
         });
-        egui::CollapsingHeader::new("Ghi chú").id_salt("kypho_notes").show(ui, |ui| {
-            if ui
-                .add(
-                    egui::TextEdit::multiline(&mut k.notes)
-                        .desired_rows(4)
-                        .desired_width(f32::INFINITY)
-                        .hint_text("Ghi chú chung của kỳ phổ"),
-                )
-                .changed()
-            {
-                k.dirty = true;
-            }
-        });
-        ui.separator();
+        if self.kypho_notes_open {
+            egui::ScrollArea::vertical().id_salt("kypho_notes").max_height(90.0).show(ui, |ui| {
+                let edit = egui::TextEdit::multiline(&mut k.notes)
+                    .desired_rows(4)
+                    .desired_width(f32::INFINITY)
+                    .hint_text("Ghi chú chung của kỳ phổ");
+                if ui.add(edit).changed() {
+                    k.dirty = true;
+                }
+            });
+        }
 
-        // Nhật ký: đường đi từ thế xuất phát tới thế đang xem.
+        // Đường đi, gọn trong một dòng: về đầu, hai nước cuối, rồi nút lùi / tiến.
         let cursor = k.cursor;
         let path = k.path(cursor);
-        ui.horizontal_wrapped(|ui| {
+        let mut ahead = k.path(self.kypho_ahead);
+        if !ahead.starts_with(&path) {
+            self.kypho_ahead = cursor;
+            ahead = path.clone();
+        }
+        // Tiến: theo đường vừa lùi nếu còn, không thì theo phương án đầu tiên.
+        let next = ahead.get(path.len()).copied().filter(|id| k.children(cursor).contains(id));
+        let next = next.or_else(|| k.children(cursor).first().copied());
+        let prev = path.last().map(|&id| k.node(id).parent);
+        let side_of = |i: usize| if i % 2 == 0 { k.start_turn } else { k.start_turn.opponent() };
+        ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
-            ui.label(egui::RichText::new("Nhật ký:").strong());
             if ui.selectable_label(cursor.is_none(), "Đầu").on_hover_text("Về thế xuất phát của kỳ phổ").clicked() {
                 act = Some(Act::Show(None));
             }
-            let mut turn = k.start_turn;
-            for (i, &id) in path.iter().enumerate() {
-                let number = (i + usize::from(k.start_turn == Side::Black)) / 2 + 1;
-                if turn == Side::Red {
-                    ui.label(egui::RichText::new(format!("{number}.")).weak());
-                } else if i == 0 {
-                    ui.label(egui::RichText::new(format!("{number}...")).weak());
-                }
-                let text = egui::RichText::new(&k.node(id).notation)
-                    .monospace()
-                    .color(if turn == Side::Red { RED } else { ui.visuals().strong_text_color() });
+            let first = path.len().saturating_sub(2);
+            if first > 0 {
+                ui.label(egui::RichText::new("…").weak());
+            }
+            for (i, &id) in path.iter().enumerate().skip(first) {
+                ui.label(egui::RichText::new((i + 1).to_string()).monospace().weak());
+                let color = if side_of(i) == Side::Red { RED_TEXT } else { ui.visuals().strong_text_color() };
+                let text = egui::RichText::new(&k.node(id).notation).monospace().color(color);
                 let mut r = ui.selectable_label(cursor == Some(id), text);
                 if !k.node(id).title.trim().is_empty() {
                     r = r.on_hover_text(k.node(id).title.trim());
@@ -2250,19 +2463,21 @@ impl App {
                 if r.clicked() {
                     act = Some(Act::Show(Some(id)));
                 }
-                turn = turn.opponent();
             }
-            if !path.is_empty() && turn == Side::Black {
-                ui.label(egui::RichText::new("...").weak());
-            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.add_enabled(next.is_some(), egui::Button::new("▶")).on_hover_text("Nước sau trong kỳ phổ").clicked() {
+                    act = Some(Act::Show(next));
+                }
+                if ui.add_enabled(prev.is_some(), egui::Button::new("◀")).on_hover_text("Nước trước trong kỳ phổ").clicked() {
+                    act = prev.map(Act::Show);
+                }
+            });
         });
 
-        // Bàn cờ có đang hiện đúng thế này không.
-        let synced = k.fen_at(cursor) == game_fen;
-        if !synced {
+        if !on_board {
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("Bàn cờ đang ở thế khác.").small().color(ui.visuals().warn_fg_color));
-                if ui.small_button("Hiện thế này trên bàn cờ").clicked() {
+                ui.label(egui::RichText::new("Thế trên bàn chưa có ở đây.").small().color(ui.visuals().warn_fg_color));
+                if ui.small_button("Về thế của kỳ phổ").clicked() {
                     act = Some(Act::Show(cursor));
                 }
             });
@@ -2270,14 +2485,17 @@ impl App {
 
         // Danh sách nước đi tiếp.
         let children: Vec<KNodeId> = k.children(cursor).to_vec();
-        ui.label(egui::RichText::new(format!("Danh sách nước đi ({}):", children.len())).strong());
+        let red_to_move = side_of(path.len()) == Side::Red;
+        let move_color = if red_to_move { RED_TEXT } else { ui.visuals().strong_text_color() };
+        // Nước đi to hơn chữ thường 30% để dễ nghiên cứu.
+        let move_size = egui::TextStyle::Monospace.resolve(ui.style()).size * 1.3;
+        ui.separator();
         egui::ScrollArea::vertical()
             .id_salt("kypho_moves")
-            .auto_shrink([false, true])
-            .max_height(320.0)
+            .auto_shrink([false, false])
             .show(ui, |ui| {
                 if children.is_empty() {
-                    ui.label(egui::RichText::new("Chưa có phương án nào. Đánh trên bàn cờ rồi bấm \"➕ Thêm phương án từ nhật ký\".").small().weak());
+                    ui.label(egui::RichText::new("Chưa có phương án nào. Đi quân trên bàn cờ rồi bấm Thêm.").small().weak());
                 }
                 for (i, &id) in children.iter().enumerate() {
                     ui.horizontal(|ui| {
@@ -2285,30 +2503,33 @@ impl App {
                         let notation = k.node(id).notation.clone();
                         let r = ui
                             .add(
-                                egui::Button::selectable(false, egui::RichText::new(notation).monospace().strong())
-                                    .min_size(egui::vec2(72.0, 0.0)),
+                                egui::Button::selectable(false, egui::RichText::new(notation).monospace().size(move_size).color(move_color))
+                                    .min_size(egui::vec2(76.0, 0.0)),
                             )
                             .on_hover_text("Đi nước này: bàn cờ hiện thế sau nước đó, danh sách chuyển sang các nước tiếp theo");
                         if r.clicked() {
                             act = Some(Act::Show(Some(id)));
                         }
+                        ui.checkbox(&mut k.node_mut(id).arrow, "").on_hover_text("Tick để vẽ mũi tên nước này trên bàn cờ");
                         let more = k.children(Some(id)).len();
                         if more > 0 {
                             ui.label(egui::RichText::new(format!("›{more}")).small().weak())
                                 .on_hover_text(format!("Có {more} phương án đi tiếp"));
                         }
-                        ui.label("|");
-                        // Nút sắp xếp / xoá bên phải, tiêu đề chiếm phần còn lại.
+                        // Nút sắp xếp / xoá nằm bên phải, tiêu đề chiếm phần còn lại.
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button("✕").on_hover_text("Xoá phương án này (cùng các nước sau nó)").clicked() {
-                                act = Some(Act::Delete(id));
-                            }
-                            if ui.small_button("⬇").on_hover_text("Chuyển xuống").clicked() {
-                                act = Some(Act::Shift(id, false));
-                            }
-                            if ui.small_button("⬆").on_hover_text("Chuyển lên").clicked() {
-                                act = Some(Act::Shift(id, true));
-                            }
+                            ui.menu_button("⋯", |ui| {
+                                for (label, a) in [
+                                    ("⬆ Chuyển lên", Act::Shift(id, true)),
+                                    ("⬇ Chuyển xuống", Act::Shift(id, false)),
+                                    ("✕ Xoá (cùng các nước sau nó)", Act::Delete(id)),
+                                ] {
+                                    if ui.button(label).clicked() {
+                                        act = Some(a);
+                                        ui.close();
+                                    }
+                                }
+                            });
                             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                                 let n = k.node(id);
                                 let has_note = !n.note.trim().is_empty();
@@ -2370,46 +2591,15 @@ impl App {
                 }
             });
 
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            if ui
-                .button("➕ Thêm phương án từ nhật ký")
-                .on_hover_text(
-                    "Thêm các nước của nhánh đang xem trong nhật ký (từ nước đầu tới cuối nhánh) vào kỳ phổ. \
-                     Nước đã có thì giữ nguyên, nước mới thành phương án mới.",
-                )
-                .clicked()
-            {
-                act = Some(Act::Merge(false));
-            }
-            if ui
-                .small_button("Tất cả các nhánh")
-                .on_hover_text("Thêm mọi nhánh trong nhật ký vào kỳ phổ")
-                .clicked()
-            {
-                act = Some(Act::Merge(true));
-            }
-        });
-        ui.label(
-            egui::RichText::new(
-                "Đánh trên bàn cờ (hai người, đấu với máy hay máy đấu máy), xong bấm nút trên để cập nhật kỳ phổ.",
-            )
-            .small()
-            .weak(),
-        );
-
         self.kypho_expanded = expanded;
         match act {
             Some(Act::Show(at)) => self.kypho_show(at),
             Some(Act::Delete(id)) => {
-                if let Some(k) = self.kypho.as_mut() {
-                    k.delete(id);
-                }
+                self.kypho.delete(id);
+                self.kypho_followed = None;
             }
             Some(Act::Shift(id, up)) => {
-                if let Some(k) = self.kypho.as_mut() {
-                    k.shift(id, up);
-                }
+                self.kypho.shift(id, up);
             }
             Some(Act::File(a)) => self.kypho_file_action(a),
             Some(Act::Save(as_new)) => self.kypho_save(as_new),
@@ -2424,7 +2614,7 @@ impl App {
         // Kết quả của nhánh đang xem (đi tới cuối nhánh chính), nếu ván đã kết thúc.
         let mut line_end = Game::from_position(self.game.start_board.clone(), self.game.start_turn);
         for id in self.tree.path(self.tree.line_end(self.cursor)) {
-            line_end.play(self.tree.node(id).mv);
+            line_end.replay(self.tree.node(id).mv);
         }
         let game_result = match line_end.status {
             Status::Won(Side::Red) => Some(Outcome::RedWins),
@@ -2519,23 +2709,6 @@ impl App {
         self.survey = Some(Survey::new(&self.game, key, self.survey_shallow, self.survey_deep));
     }
 
-    fn survey_window(&mut self, ctx: &egui::Context) {
-        let mut open = self.survey_open;
-        egui::Window::new("Duyệt các nước đi")
-            .open(&mut open)
-            .default_width(340.0)
-            .default_height(560.0)
-            .resizable(true)
-            .show(ctx, |ui| self.survey_ui(ui));
-        if !open {
-            // Đóng cửa sổ thì dừng duyệt (kết quả vẫn giữ để mở lại xem).
-            self.survey_open = false;
-            if let Some(sv) = &mut self.survey {
-                sv.running = false;
-            }
-        }
-    }
-
     fn survey_ui(&mut self, ui: &mut egui::Ui) {
         let key = self.search_key();
         let has_current = self.survey.as_ref().is_some_and(|sv| sv.key == key);
@@ -2552,10 +2725,10 @@ impl App {
         };
 
         ui.horizontal(|ui| {
-            ui.label("Lượt 1: độ sâu");
-            ui.add(egui::DragValue::new(&mut self.survey_shallow).range(1..=40));
-            ui.label("Lượt 2:");
-            ui.add(egui::DragValue::new(&mut self.survey_deep).range(1..=80));
+            ui.label("Độ sâu");
+            ui.add(egui::DragValue::new(&mut self.survey_shallow).range(1..=40)).on_hover_text("Lượt 1: chấm nhanh mọi nước");
+            ui.label("rồi");
+            ui.add(egui::DragValue::new(&mut self.survey_deep).range(1..=80)).on_hover_text("Lượt 2: chấm lại sâu hơn, từ nước tốt nhất");
         });
         if self.survey_deep < self.survey_shallow {
             self.survey_deep = self.survey_shallow;
@@ -2650,15 +2823,8 @@ impl App {
                 }
             }
         }
-        ui.label(
-            egui::RichText::new(
-                "Điểm theo bên Đỏ (+ là Đỏ ưu; M+3: Đỏ chiếu bí sau 3 nước). \
-                 Bấm một nước để xem mũi tên, bấm đúp để đi nước đó.",
-            )
-            .small()
-            .weak(),
-        );
-        ui.separator();
+        ui.label(egui::RichText::new("Điểm theo bên Đỏ. Bấm để xem mũi tên, bấm đúp để đi.").small().weak())
+            .on_hover_text("+ là Đỏ ưu, - là Đen ưu; M+3: Đỏ chiếu bí sau 3 nước");
 
         // Bảng nước đi.
         let searching = self
@@ -2799,7 +2965,46 @@ impl App {
         self.settings_open = open && !close;
     }
 
+    /// Các mũi tên cần vẽ trên bàn cờ: (nước, màu, bề rộng theo ô), cái sau đè lên cái trước.
+    fn arrows(&mut self) -> Vec<(Move, Color32, f32)> {
+        if self.setup.is_some() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        if self.game.status == Status::Playing {
+            if let Some(mv) = self.hint {
+                out.push((mv, HINT_ARROW, 0.13));
+            } else {
+                let lines: Vec<Move> = self
+                    .current_analysis()
+                    .map(|a| a.lines.iter().take(self.hints as usize).map(|l| l.mv).collect())
+                    .unwrap_or_default();
+                if let Some(mv) = self.book_arrow() {
+                    // Trùng với gợi ý của engine thì vẽ to hơn để còn thấy viền.
+                    out.push((mv, BOOK_ARROW, if lines.contains(&mv) { 0.27 } else { 0.15 }));
+                }
+                for (i, &mv) in lines.iter().enumerate().rev() {
+                    out.push((mv, LINE_COLORS[i], if i == 0 { 0.15 } else { 0.09 }));
+                }
+            }
+        }
+        if self.tool == Tool::Kypho && !self.ziga.playing() && self.follow_kypho() {
+            let color = if self.game.turn == Side::Red { RED_ARROW } else { BLACK_ARROW };
+            for &id in self.kypho.children(self.kypho.cursor) {
+                let node = self.kypho.node(id);
+                if node.arrow {
+                    out.push((node.mv, color, 0.13));
+                }
+            }
+        }
+        for (_, color, _) in &mut out {
+            *color = color.gamma_multiply(0.8);
+        }
+        out
+    }
+
     fn board_view(&mut self, ui: &mut egui::Ui) {
+        let arrows = self.arrows();
         let avail = ui.available_rect_before_wrap();
         // Bàn cờ 9x10 giao điểm, chừa lề hơn nửa ô mỗi bên.
         const PAD: f32 = 0.3;
@@ -2943,20 +3148,9 @@ impl App {
             }
         }
 
-        // Mũi tên gợi ý.
-        if !editing && let Some(hint) = self.hint {
-            let (a, b) = (to_screen(hint.from), to_screen(hint.to));
-            let dir = (b - a).normalized();
-            let stroke = Stroke::new(cell * 0.12, HINT_ARROW);
-            let tip = b - dir * radius * 0.6;
-            painter.line_segment([a + dir * radius * 0.6, tip - dir * cell * 0.2], stroke);
-            let normal = Vec2::new(-dir.y, dir.x);
-            let base = tip - dir * cell * 0.35;
-            painter.add(egui::Shape::convex_polygon(
-                vec![tip, base + normal * cell * 0.2, base - normal * cell * 0.2],
-                HINT_ARROW,
-                Stroke::NONE,
-            ));
+        // Mũi tên: thư viện cờ nằm dưới, rồi tới gợi ý của engine (nước tốt nhất to và nằm trên), kỳ phổ.
+        for (mv, color, width) in arrows {
+            draw_arrow(&painter, to_screen(mv.from), to_screen(mv.to), cell * width, color);
         }
 
         // Thông báo kết thúc ván.
@@ -3021,8 +3215,9 @@ impl App {
                 !i.modifiers.any() && i.key_pressed(egui::Key::H),
             )
         });
-        if hint && self.engine.is_some() && !self.engine_to_move() {
-            self.hint_requested = true;
+        if hint && self.engine.is_some() {
+            self.analyze = !self.analyze;
+            self.hint = None;
         }
         if undo {
             self.undo();
@@ -3036,17 +3231,17 @@ impl App {
             )
         });
         if left && let Some(id) = self.cursor {
-            self.goto(self.tree.node(id).parent);
+            self.step_to(self.tree.node(id).parent);
         }
         if right && let Some(&next) = self.tree.children(self.cursor).first() {
-            self.goto(Some(next));
+            self.step_to(Some(next));
         }
         if home && self.cursor.is_some() {
-            self.goto(None);
+            self.step_to(None);
         }
         let end_node = self.tree.line_end(self.cursor);
         if end && end_node != self.cursor {
-            self.goto(end_node);
+            self.step_to(end_node);
         }
         if new {
             self.new_game();
@@ -3062,6 +3257,18 @@ fn side_color(side: Side) -> Color32 {
         Side::Red => RED,
         Side::Black => BLACK,
     }
+}
+
+fn draw_arrow(painter: &egui::Painter, a: Pos2, b: Pos2, width: f32, color: Color32) {
+    let dir = (b - a).normalized();
+    let side = Vec2::new(-dir.y, dir.x) * width;
+    let base = b - dir * width * 2.4;
+    painter.add(egui::Shape::convex_polygon(
+        vec![a + side / 2.0, base + side / 2.0, base - side / 2.0, a - side / 2.0],
+        color,
+        Stroke::NONE,
+    ));
+    painter.add(egui::Shape::convex_polygon(vec![base + side * 1.4, b, base - side * 1.4], color, Stroke::NONE));
 }
 
 fn draw_piece(painter: &egui::Painter, center: Pos2, radius: f32, piece: Piece, use_hanzi: bool) {
@@ -3129,6 +3336,9 @@ impl eframe::App for App {
         self.handle_shortcuts(ui.ctx());
         self.poll_ziga();
         self.drive_engine();
+        // Đang chơi trên Ziga thì nhường tiếng cho trang web.
+        let on_ziga = self.ziga.is_open();
+        self.sounds.update_music(on_ziga);
         egui::Panel::right("side_panel")
             .resizable(true)
             .default_size(260.0)
@@ -3138,11 +3348,25 @@ impl eframe::App for App {
         if self.setup.is_none() {
             egui::Panel::right("log_panel")
                 .resizable(true)
-                .default_size(340.0)
-                .min_size(270.0)
+                .default_size(360.0)
+                .min_size(350.0)
                 .show(ui, |ui| {
-                    ui.add_space(8.0);
-                    self.move_log(ui);
+                    // Nửa trên là nhật ký, nửa dưới là ba tab.
+                    // Mỗi nửa có khung cố định và bị cắt ở mép, nên nội dung dài tới đâu cũng không đè lên nửa kia.
+                    let rect = ui.available_rect_before_wrap();
+                    let (top, bottom) = rect.split_top_bottom_at_fraction(0.5);
+                    let half = |ui: &mut egui::Ui, id: &str, rect: Rect| {
+                        let mut child = ui.new_child(egui::UiBuilder::new().id_salt(id).max_rect(rect));
+                        child.shrink_clip_rect(rect.expand2(egui::vec2(6.0, 0.0)));
+                        child
+                    };
+                    let mut log = half(ui, "log_half", top.with_max_y(top.max.y - 4.0));
+                    log.add_space(8.0);
+                    self.move_log(&mut log);
+                    ui.painter().hline(rect.x_range(), bottom.min.y, ui.visuals().widgets.noninteractive.bg_stroke);
+                    let mut tools = half(ui, "tool_half", bottom.with_min_y(bottom.min.y + 2.0));
+                    self.tool_panel(&mut tools);
+                    ui.allocate_rect(rect, Sense::hover());
                 });
         }
         let fill = ui.visuals().panel_fill;
@@ -3153,23 +3377,16 @@ impl eframe::App for App {
             let ctx = ui.ctx().clone();
             self.settings_window(&ctx);
         }
-        if self.survey_open {
-            let ctx = ui.ctx().clone();
-            self.survey_window(&ctx);
-        }
         if self.info_open {
             let ctx = ui.ctx().clone();
             self.info_window(&ctx);
-        }
-        if self.kypho_open {
-            let ctx = ui.ctx().clone();
-            self.kypho_window(&ctx);
         }
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         storage.set_string(OPTIONS_KEY, self.options.to_config());
-        let book = [(self.book_enabled, "on"), (self.book_red, "red"), (self.book_black, "black")]
+        storage.set_string(SOUND_KEY, self.sounds.volume.to_config());
+        let book = [(self.book_enabled, "on"), (self.book_red, "red"), (self.book_black, "black"), (self.book_hint, "hint")]
             .iter()
             .filter(|(on, _)| *on)
             .map(|(_, s)| *s)
@@ -3177,6 +3394,8 @@ impl eframe::App for App {
             .join(" ");
         storage.set_string(BOOK_KEY, book);
         storage.set_string(HIDE_EVAL_KEY, if self.hide_engine_eval { "1" } else { "0" }.to_string());
+        storage.set_string(HINTS_KEY, format!("{}{}", self.hints, if self.analyze { " on" } else { "" }));
+        storage.set_string(TOOL_KEY, self.tool.config().to_string());
         storage.set_string(LEVEL_KEY, self.level.to_config());
         storage.set_string(ZIGA_DIR_KEY, self.ziga.dir.display().to_string());
         storage.set_string(ZIGA_WATCHED_KEY, if self.ziga.save_watched { "1" } else { "0" }.to_string());

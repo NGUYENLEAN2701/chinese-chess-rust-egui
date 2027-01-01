@@ -89,14 +89,14 @@ impl Review {
 
     /// Bắt đầu chấm mọi thế cờ trong cây chưa có điểm (theo thứ tự hiển thị của
     /// nhật ký: thế xuất phát, rồi từng dòng). Đổi độ sâu thì chấm lại tất cả.
-    pub fn start(&mut self, tree: &MoveTree, offset: usize, depth: u32) {
+    pub fn start(&mut self, tree: &MoveTree, depth: u32) {
         if depth != self.depth {
             self.marks.clear();
             self.depth = depth;
         }
-        let nodes = std::iter::once(None).chain(tree.rows(offset, &Folded::new()).into_iter().flat_map(|row| {
+        let nodes = std::iter::once(None).chain(tree.rows(&Folded::new()).into_iter().flat_map(|row| {
             row.tokens.into_iter().filter_map(|t| match t {
-                Token::Move { id, .. } => Some(Some(id)),
+                Token::Move(id) => Some(Some(id)),
                 _ => None,
             })
         }));
@@ -120,7 +120,7 @@ impl Review {
             }
             let mut g = Game::from_position(game.start_board.clone(), game.start_turn);
             for id in tree.path(node) {
-                g.play(tree.node(id).mv);
+                g.replay(tree.node(id).mv);
             }
             if let Status::Won(side) = g.status {
                 self.marks.insert(node, Mark::Won(side));
@@ -176,7 +176,7 @@ mod tests {
     use crate::game::Move;
 
     fn info(score: Score) -> Info {
-        Info { depth: 10, score, pv: vec![] }
+        Info { depth: 10, score, pv: vec![], multipv: 1, nps: 0 }
     }
 
     #[test]
@@ -188,7 +188,7 @@ mod tests {
         let b = add(Some(a), "h9g7");
         let v = add(Some(a), "b9c7"); // nhánh phụ
         let mut r = Review::new(DEFAULT_DEPTH);
-        r.start(&tree, 0, 10);
+        r.start(&tree, 10);
         assert_eq!(r.total, 4); // thế xuất phát + 3 nước
 
         let mut seen = Vec::new();
@@ -209,7 +209,7 @@ mod tests {
 
         // Chấm lại cùng độ sâu: chỉ chấm nước mới.
         let c = tree.add(Some(b), Move::from_uci("h0g2").unwrap(), "h0g2".into(), "");
-        r.start(&tree, 0, 10);
+        r.start(&tree, 10);
         assert_eq!(r.total, 1);
         r.prepare(&tree, &game);
         assert_eq!(r.current(), Some(Some(c)));
@@ -218,7 +218,7 @@ mod tests {
         assert_eq!(r.current(), Some(Some(c)));
 
         // Đổi độ sâu: chấm lại tất cả.
-        r.start(&tree, 0, 12);
+        r.start(&tree, 12);
         assert_eq!(r.total, 5);
         assert!(r.marks.is_empty());
     }

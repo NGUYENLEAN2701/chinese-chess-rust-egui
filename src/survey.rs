@@ -234,7 +234,7 @@ mod tests {
     use super::*;
 
     fn info(depth: u32, score: Score, pv: &[&str]) -> Info {
-        Info { depth, score, pv: pv.iter().map(|s| s.to_string()).collect() }
+        Info { depth, score, pv: pv.iter().map(|s| s.to_string()).collect(), multipv: 1, nps: 0 }
     }
 
     #[test]
@@ -314,7 +314,7 @@ mod tests {
         let t0 = std::time::Instant::now();
         while s.phase != Phase::Best {
             let (mv, limit) = s.next_job(true).unwrap();
-            e.go(&key[0], &key[1..], limit, Some(&mv));
+            e.go(&key[0], &key[1..], limit, Some(&mv), 1);
             let mut last = None;
             loop {
                 match e.poll() {
@@ -340,7 +340,7 @@ mod tests {
         // Lượt 3: go infinite trên nước tốt nhất, nhận info dần rồi dừng.
         let (mv, limit) = s.next_job(true).unwrap();
         assert_eq!(limit, Limit::Infinite);
-        e.go(&key[0], &key[1..], limit, Some(&mv));
+        e.go(&key[0], &key[1..], limit, Some(&mv), 1);
         let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
         let mut stopped = false;
         loop {

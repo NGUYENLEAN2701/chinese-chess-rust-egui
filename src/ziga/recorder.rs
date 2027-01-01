@@ -4,7 +4,7 @@
 //! chuỗi là độ dài i16 + UTF-8. Toạ độ nước đi luôn nhìn từ bên Đỏ: cột 0-8 từ trái, hàng 0-9
 //! từ dưới lên (đúng như UCI).
 
-use crate::game::{Board, Game, Kind, Move, Piece, ROWS, Side, Status, in_bounds};
+use crate::game::{Board, Game, Kind, Move, Piece, ROWS, Side, in_bounds};
 use crate::record::{GameInfo, Outcome};
 use std::collections::HashMap;
 
@@ -98,11 +98,8 @@ fn to_move(m: [i8; 4]) -> Option<Move> {
 
 impl Live {
     fn play(&mut self, mv: Move) -> bool {
-        // Ziga xử lặp thế khác app cờ tướng: cứ ghi tiếp, lúc lưu mới cắt (xem `cut_after_ruling`).
-        if self.game.ruling().is_some() {
-            self.game.status = Status::Playing;
-        }
-        self.game.play(mv)
+        // Ziga có thể xử khác luật của app: app đã xử xong ván mà Ziga còn đi tiếp thì vẫn ghi.
+        self.game.replay(mv)
     }
 }
 

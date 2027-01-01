@@ -103,7 +103,7 @@ impl Ziga {
             self.status = ("Ván vừa xem đã xong (không lưu).".into(), false);
             return false;
         }
-        let (game, mut info) = cut_after_ruling(f.game, f.info);
+        let (game, mut info) = (f.game, f.info);
         info.fill_now();
         match save_new(&self.dir, &game, &info) {
             Ok(path) => {
@@ -120,28 +120,6 @@ impl Ziga {
             }
         }
     }
-}
-
-/// App xử hoà / thua khi thế cờ lặp lần 4 và không cho đi tiếp, còn Ziga có thể xử khác.
-/// Cắt ván ở phán quyết để file mở lại được, phần sau ghi vào ghi chú.
-fn cut_after_ruling(full: Game, mut info: GameInfo) -> (Game, GameInfo) {
-    let cut = full.history.iter().position(|r| r.ruling.is_some()).map_or(full.history.len(), |i| i + 1);
-    if cut == full.history.len() {
-        return (full, info);
-    }
-    let extra: Vec<String> = full.history[cut..].iter().map(|r| format!("{}{}", r.notation, r.suffix())).collect();
-    if !info.notes.is_empty() {
-        info.notes.push('\n');
-    }
-    info.notes.push_str(&format!(
-        "App xử ván kết thúc ở đây do lặp thế cờ, nhưng trên Ziga còn đi tiếp: {}",
-        extra.join(" ")
-    ));
-    let mut game = Game::from_position(full.start_board.clone(), full.start_turn);
-    for r in &full.history[..cut] {
-        game.play(r.mv);
-    }
-    (game, info)
 }
 
 /// Lưu ra file mới, không bao giờ đè file có sẵn.
@@ -165,16 +143,13 @@ fn save_new(dir: &Path, game: &Game, info: &GameInfo) -> Result<PathBuf, String>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::game::{Move, Status};
+    use crate::game::Move;
     use crate::record::Outcome;
 
     fn game(moves: &str) -> Game {
         let mut g = Game::default();
         for m in moves.split_whitespace() {
-            if g.ruling().is_some() {
-                g.status = Status::Playing;
-            }
-            assert!(g.play(Move::from_uci(m).unwrap()), "{m}");
+            assert!(g.replay(Move::from_uci(m).unwrap()), "{m}");
         }
         g
     }
@@ -200,11 +175,10 @@ mod tests {
         assert!(z.finished(done(Some(Side::Black), &long)));
         let second = z.last.take().unwrap();
         assert_ne!(first, second.path);
-        assert!(second.info.notes.contains("C2=5"));
-        for p in [first, second.path] {
+        for (p, moves) in [(first, 2), (second.path, 22)] {
             let (info, rest) = GameInfo::extract(&std::fs::read_to_string(p).unwrap());
             assert_eq!(info.red, "An");
-            assert!(!Game::from_save_text(&rest).unwrap().history.is_empty());
+            assert_eq!(Game::from_save_text(&rest).unwrap().history.len(), moves);
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }

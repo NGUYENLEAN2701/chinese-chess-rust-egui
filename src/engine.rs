@@ -40,6 +40,10 @@ pub struct Info {
     pub depth: u32,
     pub score: Score,
     pub pv: Vec<String>,
+    /// Phương án thứ mấy (1 là tốt nhất).
+    pub multipv: u32,
+    /// Số thế cờ mỗi giây (0 nếu engine không in).
+    pub nps: u64,
 }
 
 /// Sự kiện từ engine gửi về.
@@ -160,6 +164,8 @@ pub struct Engine {
     pub name: Option<String>,
     pub flavor: Flavor,
     alive: bool,
+    /// Số phương án (MultiPV) đang đặt trong engine.
+    lines: u32,
 }
 
 impl Engine {
@@ -230,6 +236,7 @@ impl Engine {
             name: None,
             flavor,
             alive: true,
+            lines: 1,
         };
 
         let nnue = dir.join("pikafish.nnue");
@@ -261,7 +268,12 @@ impl Engine {
 
     /// Bắt đầu tìm nước đi cho thế cờ: FEN thế xuất phát + danh sách nước đi UCI.
     /// `searchmoves`: nếu có, engine chỉ xét nước đó ở gốc (để chấm điểm riêng từng nước).
-    pub fn go(&mut self, fen: &str, moves: &[String], limit: Limit, searchmoves: Option<&str>) {
+    /// `lines`: số phương án tốt nhất cần trả về.
+    pub fn go(&mut self, fen: &str, moves: &[String], limit: Limit, searchmoves: Option<&str>, lines: u32) {
+        if lines != self.lines {
+            self.lines = lines;
+            self.send(&format!("setoption name MultiPV value {lines}"));
+        }
         let mut pos = format!("position fen {fen}");
         if !moves.is_empty() {
             pos.push_str(" moves ");
@@ -336,20 +348,23 @@ pub fn parse_line(line: &str) -> Option<Event> {
             let rest: Vec<&str> = words.collect();
             if rest.first() == Some(&"string") {
                 let msg = rest[1..].join(" ");
-                return msg
-                    .to_ascii_lowercase()
-                    .contains("error")
-                    .then_some(Event::Error(msg));
+                // Engine không có MultiPV thì chỉ đưa ra một phương án, không phải lỗi.
+                let is_error = msg.to_ascii_lowercase().contains("error") && !msg.contains("MultiPV");
+                return is_error.then_some(Event::Error(msg));
             }
             let mut depth = None;
             let mut score = None;
             let mut pv = Vec::new();
             let mut multipv = 1;
+            let mut nps = 0;
             let mut i = 0;
             while i < rest.len() {
                 match rest[i] {
                     "depth" => depth = rest.get(i + 1).and_then(|s| s.parse().ok()),
                     "multipv" => multipv = rest.get(i + 1).and_then(|s| s.parse().ok()).unwrap_or(1),
+                    "nps" => nps = rest.get(i + 1).and_then(|s| s.parse().ok()).unwrap_or(0),
+                    // Điểm chặn trên / chặn dưới, chưa phải điểm thật.
+                    "lowerbound" | "upperbound" => return None,
                     "score" => {
                         let v = rest.get(i + 2).and_then(|s| s.parse().ok());
                         score = match (rest.get(i + 1), v) {
@@ -366,11 +381,9 @@ pub fn parse_line(line: &str) -> Option<Event> {
                 }
                 i += 1;
             }
-            // Bỏ qua dòng "currmove" (không có score) và các dòng multipv phụ.
+            // Bỏ qua dòng "currmove" (không có score).
             match (depth, score) {
-                (Some(depth), Some(score)) if multipv == 1 => {
-                    Some(Event::Info(Info { depth, score, pv }))
-                }
+                (Some(depth), Some(score)) => Some(Event::Info(Info { depth, score, pv, multipv, nps })),
                 _ => None,
             }
         }
@@ -464,12 +477,19 @@ mod tests {
                 depth: 8,
                 score: Score::Cp(34),
                 pv: vec!["b2e2".into(), "h7e7".into(), "h0g2".into()],
+                multipv: 1,
+                nps: 424571,
             }))
         );
         assert_eq!(
             parse_line("info depth 5 seldepth 2 multipv 1 score mate -3 nodes 34 pv e7d7"),
-            Some(Event::Info(Info { depth: 5, score: Score::Mate(-3), pv: vec!["e7d7".into()] }))
+            Some(Event::Info(Info { depth: 5, score: Score::Mate(-3), pv: vec!["e7d7".into()], multipv: 1, nps: 0 }))
         );
+        assert!(matches!(
+            parse_line("info depth 5 multipv 3 score cp 10 pv e7d7"),
+            Some(Event::Info(Info { multipv: 3, .. }))
+        ));
+        assert_eq!(parse_line("info depth 5 multipv 1 score cp 10 lowerbound nodes 34 pv e7d7"), None);
         assert_eq!(
             parse_line("bestmove b2e2 ponder h9g7"),
             Some(Event::BestMove(Some("b2e2".into())))
@@ -510,12 +530,15 @@ mod tests {
                 depth: 16,
                 score: Score::Cp(34),
                 pv: vec!["h2e2".into(), "h9g7".into()],
+                multipv: 1,
+                nps: 0,
             }))
         );
         assert!(matches!(
             parse_line("info string error: option error: unknown option: EvalFile"),
             Some(Event::Error(_))
         ));
+        assert_eq!(parse_line("info string error: option error: unknown option: MultiPV"), None);
     }
 
     /// Chạy thật với engine mặc định (PikaRust nếu có): `cargo test --release -- --ignored`
@@ -526,7 +549,7 @@ mod tests {
         let opts = Options { threads: 2, hash_mb: 32 };
         let mut e = Engine::start(&path, opts, || {}).unwrap();
         let start = crate::game::Board::initial().to_fen(crate::game::Side::Red);
-        e.go(&start, &["h2e2".to_string()], Limit::Depth(8), None);
+        e.go(&start, &["h2e2".to_string()], Limit::Depth(8), None, 1);
         let start = std::time::Instant::now();
         loop {
             match e.poll() {

@@ -5,7 +5,7 @@
 # Kết quả:                 dist/co-tuong_<phiên bản>_amd64.deb
 # Cài:                     sudo apt install ./dist/co-tuong_<phiên bản>_amd64.deb
 #
-# Cần: cargo, dpkg-deb, ImageMagick (convert) để tạo các cỡ biểu tượng.
+# Cần: cargo, dpkg-deb, libasound2-dev (âm thanh), ImageMagick (convert) để tạo các cỡ biểu tượng.
 # Gói cài app vào /opt/co-tuong (kèm pikafish-engine/), lệnh /usr/bin/co-tuong,
 # mục "Cờ tướng" trong menu ứng dụng và biểu tượng.
 set -euo pipefail
@@ -99,7 +99,7 @@ chmod 644 "$PKG/usr/share/doc/$NAME/"*
 echo "==> Thông tin gói"
 # Thư viện liên kết trực tiếp (dpkg-shlibdeps), cộng các thư viện đồ hoạ mà winit/glow
 # nạp lúc chạy (dlopen) nên dpkg-shlibdeps không thấy.
-SHLIBS="libc6, libgcc-s1"
+SHLIBS="libc6, libgcc-s1, libasound2t64 | libasound2"
 if command -v dpkg-shlibdeps >/dev/null; then
     mkdir -p "$BUILD/shl/debian"
     printf 'Source: %s\n\nPackage: %s\nArchitecture: %s\n' "$NAME" "$NAME" "$ARCH" > "$BUILD/shl/debian/control"
@@ -121,8 +121,8 @@ Homepage: https://github.com/official-pikafish/Pikafish
 Description: Cờ tướng (xiangqi) với engine Pikafish
  Ứng dụng chơi và phân tích cờ tướng viết bằng Rust + egui: chơi với máy,
  máy đấu máy, gợi ý, duyệt và chấm điểm các nước đi, nhật ký nước đi dạng cây
- có nhánh, biên bản ván đấu, thư viện cờ chessdb.cn, luật trường chiếu /
- trường tróc, chơi trên Ziga và tự lưu ván (cần Chrome hoặc Chromium). Đóng gói kèm engine Pikafish (GPL-3) và file mạng NNUE.
+ có nhánh, biên bản ván đấu, thư viện cờ chessdb.cn, luật chiếu mãi /
+ bắt mãi, nhạc nền và hiệu ứng, chơi trên Ziga và tự lưu ván (cần Chrome hoặc Chromium). Đóng gói kèm engine Pikafish (GPL-3) và file mạng NNUE.
 EOF
 
 mkdir -p dist
